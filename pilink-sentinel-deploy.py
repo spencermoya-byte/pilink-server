@@ -322,6 +322,7 @@ def main():
 
     good, result, err = api('PUT', f'{acct}/workers/scripts/{args.name}', token,
                             multipart=build_multipart(worker_src, do_metadata))
+    alarm_mode = bool(good)
     if good:
         check('uploaded worker with Durable Object alarm + KV binding', True, '')
     else:
@@ -347,10 +348,13 @@ def main():
 
     # ---------------------------------------------------------------- 6
     print('\n=== 6. Cron trigger ===')
+    # Alarm mode needs no cron (it cost 1,440 KV lists/day, over the 1,000 free
+    # limit); an empty list clears a stale one. The KV fallback needs it to sweep.
+    crons = [] if alarm_mode else [{'cron': '* * * * *'}]
     good, result, err = api('PUT', f'{acct}/workers/scripts/{args.name}/schedules',
-                            token, body=[{'cron': '* * * * *'}])
-    check('set cron to every minute', good, err)
-    if not good:
+                            token, body=crons)
+    check('set cron to every minute' if crons else 'cleared cron (alarm mode)', good, err)
+    if not good and crons:
         print('        WITHOUT THIS NOTHING EVER FIRES. The worker will accept')
         print('        heartbeats and store them and never look at them again.')
 

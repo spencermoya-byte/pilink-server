@@ -1,0 +1,27 @@
+[Unit]
+Description=PiLink Doctor (self-healing for pilink-server)
+After=network.target pilink-server.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Root, but the script is root-owned and the unit is sandboxed. @PILINK_DIR@ is
+# the server user's ~/.pilink (install.sh substitutes it); read-only except for
+# deleting rotated pilink logs.
+Environment=PILINK_DIR=@PILINK_DIR@
+ExecStart=/usr/bin/python3 -u /usr/local/lib/pilink/pilink-doctor.py
+Restart=always
+RestartSec=5
+StateDirectory=pilink-doctor
+LogsDirectory=pilink-doctor
+LogsDirectoryMode=0755
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@PILINK_DIR@
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

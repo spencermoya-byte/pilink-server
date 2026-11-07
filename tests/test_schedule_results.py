@@ -138,3 +138,32 @@ def test_updates_come_from_the_public_mirror_without_a_token():
     # No release published is not "an update is waiting".
     check = src[src.index("    def on_check_server_update"):src.index("    def on_pull_update")]
     assert "'hasUpdate': True" not in check
+
+
+def test_push_data_is_mirrored_where_expo_notifications_reads_it():
+    """expo-notifications exposes a remote push's data from a top-level `body`
+    key. Without the mirror every tap on a PiLink notification led nowhere."""
+    src = SERVER.read_text()
+    push = src[src.index("def push_notify"):src.index("def ", src.index("def push_notify") + 10)]
+    assert "'pilink': data," in push and "'body': data," in push
+    sent = src[src.index("def _sentinel_payload"):src.index("\ndef ", src.index("def _sentinel_payload") + 10)]
+    assert "'pilink': data, 'body': data" in sent
+
+
+def test_name_follows_the_hostname(tmp_path):
+    """Renamed Streaming-Pi -> PiLink, notifications kept saying Streaming-Pi:
+    CONFIG['name'] was set once at first start and never again."""
+    import types as _t
+    cfg_file = tmp_path / "config.json"
+    host = {"name": "PiLink"}
+    config = {"name": "Streaming-Pi", "pairing_key": "k" * 32}
+    ns = load({"_sync_name_to_hostname"}, json=json, CONFIG=config, CONFIG_FILE=cfg_file,
+              subprocess=_t.SimpleNamespace(getoutput=lambda cmd: host["name"] + "\n"))
+    assert ns["_sync_name_to_hostname"]() is True
+    assert config["name"] == "PiLink"
+    assert json.loads(cfg_file.read_text())["name"] == "PiLink"           # persisted
+    assert json.loads(cfg_file.read_text())["pairing_key"] == "k" * 32    # nothing else lost
+    assert oct(cfg_file.stat().st_mode & 0o777) == "0o600"
+    assert ns["_sync_name_to_hostname"]() is False                        # no-op when equal
+    host["name"] = "localhost"                                            # never adopt a placeholder
+    assert ns["_sync_name_to_hostname"]() is False and config["name"] == "PiLink"

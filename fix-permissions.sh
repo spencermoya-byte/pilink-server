@@ -150,6 +150,88 @@ main()
 HELPEREOF
 chmod 0755 "$HELPER"
 
+# ---------------------------------------------------------- hostname rename
+# The app's "rename this Pi" needs root for hostnamectl, /etc/hosts, avahi and a
+# DHCP re-request. Rather than grant those tools (sed -i as root is arbitrary
+# file write), one root-owned helper takes exactly one argument, validates it as
+# an RFC 1123 label itself, and does the lot. The argument is never evaluated.
+HOST_HELPER=/usr/local/sbin/pilink-hostname
+cat > "$HOST_HELPER" <<'HOSTEOF'
+#!/bin/bash
+# PiLink: set the system hostname. Usage: pilink-hostname <name>
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ "$#" -ne 1 ]; then echo "usage: pilink-hostname <name>" >&2; exit 2; fi
+NEW=$1
+if [ "${#NEW}" -lt 1 ] || [ "${#NEW}" -gt 63 ]; then echo "invalid hostname" >&2; exit 2; fi
+case $NEW in
+  *[!A-Za-z0-9-]*|-*|*-) echo "invalid hostname" >&2; exit 2 ;;
+esac
+hostnamectl set-hostname -- "$NEW" || exit 1
+if [ -f /etc/hosts ]; then
+  TMP=$(mktemp /etc/hosts.pilink.XXXXXX) || exit 1
+  if grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+    awk -v n="$NEW" '/^127\.0\.1\.1[ \t]/ { print "127.0.1.1\t" n; next } { print }' /etc/hosts > "$TMP"
+  else
+    { cat /etc/hosts; printf '127.0.1.1\t%s\n' "$NEW"; } > "$TMP"
+  fi
+  chmod --reference=/etc/hosts "$TMP" 2>/dev/null || chmod 0644 "$TMP"
+  # rename is atomic; if /etc/hosts is a bind mount (containers) fall back to in-place
+  mv -f "$TMP" /etc/hosts 2>/dev/null || cat "$TMP" > /etc/hosts || echo "hosts update failed" >&2
+  rm -f "$TMP"
+fi
+if command -v systemctl >/dev/null 2>&1 && systemctl cat avahi-daemon >/dev/null 2>&1; then
+  systemctl restart avahi-daemon >/dev/null 2>&1 || true
+fi
+IFACE=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+if [ -n "$IFACE" ]; then
+  if command -v nmcli >/dev/null 2>&1 && nmcli device reapply "$IFACE" >/dev/null 2>&1; then :
+  elif command -v dhcpcd >/dev/null 2>&1; then dhcpcd -n "$IFACE" >/dev/null 2>&1 || true
+  fi
+fi
+exit 0
+HOSTEOF
+chown root:root "$HOST_HELPER"
+chmod 0755 "$HOST_HELPER"
+
+# ------------------------------------------------------- IP address (fixed/auto)
+# The app's "IP address" screen. Changing a Pi's address needs root and lives
+# in a different place per distro (NetworkManager, netplan, dhcpcd), so it
+# gets its own root helper -- shipped next to this script as pilink-network.py
+# and installed root-owned here, so the service can never modify it. Like the
+# boot-config helper it takes NO arguments through sudo (the trailing "" in
+# its sudoers line) and reads one request file it checks the owner of; it
+# validates everything itself. Every change it makes is provisional: undone by
+# a timer unless the app confirms it, and at the next boot if still unconfirmed.
+NET_SRC="$(dirname "$(readlink -f "$0")")/pilink-network.py"
+NET_HELPER=/usr/local/sbin/pilink-network
+NET_OK=0
+if [ -f "$NET_SRC" ]; then
+  install -o root -g root -m 0755 "$NET_SRC" "$NET_HELPER"
+  printf '{"owner_uid": %s, "request": "%s"}\n' "$OWNER_UID" "$PILINK_HOME/.pilink/network_request.json" \
+    > /etc/pilink-network.conf
+  chmod 0644 /etc/pilink-network.conf
+  install -d -o root -g root -m 0700 /var/lib/pilink
+  cat > /etc/systemd/system/pilink-network-boot.service <<'UNIT'
+[Unit]
+Description=PiLink: undo a network change that was never confirmed
+After=NetworkManager.service systemd-networkd.service dhcpcd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pilink-network --boot-check
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl enable pilink-network-boot.service >/dev/null 2>&1 || true
+  NET_OK=1
+  echo "  IP address: root helper + boot safety check installed"
+else
+  echo "  IP address: $NET_SRC not found -- the app's IP address screen will be unavailable" >&2
+fi
+
 # ------------------------------------------------------------ power control
 # An eth_led dtparam is firmware configuration: writing it above changes
 # nothing until the Pi reboots. Without a rule here the server runs
@@ -178,11 +260,11 @@ done
 # you would rather apply system updates by hand.
 APT=$(command -v apt-get || true)
 APT_RULES=""
-if [ -n "$APT" ]; then
+# if [ -n "$APT" ]; then
   # Exactly what pilink-server.py runs -- sudoers matches the whole command
   # line, so `apt-get update` alone would NOT permit `apt-get update -qq`.
-  APT_RULES="$APT update -y, $APT update -qq, $APT upgrade -y"
-fi
+#  APT_RULES="$APT update -y, $APT update -qq, $APT upgrade -y"
+# fi
 
 {
   echo "# Installed by PiLink (fix-permissions.sh)."
@@ -199,6 +281,13 @@ fi
     echo "# Package updates for the app's Updates screen. Exact argv only, though"
     echo "# passwordless apt is passwordless root by nature -- see the note above."
     echo "$PILINK_USER ALL=(root) NOPASSWD: $APT_RULES"
+  fi
+  echo "# Hostname rename. The helper re-validates its one argument (RFC 1123)."
+  echo "$PILINK_USER ALL=(root) NOPASSWD: $HOST_HELPER *"
+  if [ "$NET_OK" -eq 1 ]; then
+    echo "# IP address settings. \"\" = no arguments allowed: the helper reads its"
+    echo "# request from a file it checks the owner of, and validates everything."
+    echo "$PILINK_USER ALL=(root) NOPASSWD: $NET_HELPER \"\""
   fi
 } > /etc/sudoers.d/pilink
 chmod 0440 /etc/sudoers.d/pilink
@@ -231,11 +320,15 @@ if [ -n "$FIRST_LED" ]; then
   check test -w "/sys/class/leds/$FIRST_LED/trigger" || rc=1
 fi
 check sudo -n -l "$HELPER" || rc=1
+check sudo -n -l "$HOST_HELPER" pilink-check || rc=1
 if [ -n "$POWER" ]; then
   check sudo -n -l "${POWER%%,*}" || rc=1
 fi
 if [ -n "$APT" ]; then
   check sudo -n -l "$APT" update -qq || rc=1
+fi
+if [ "$NET_OK" -eq 1 ]; then
+  check sudo -n -l "$NET_HELPER" || rc=1
 fi
 [ "$rc" -eq 0 ] || echo "  one or more checks failed -- see above" >&2
 

@@ -7,6 +7,10 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import os, json, time, select, socket, ssl, threading, subprocess, secrets, shutil, stat, hashlib, re
+import ipaddress
+import asyncio
+import random
+import platform
 import base64
 import hmac
 import sys
@@ -696,12 +700,19 @@ def push_notify(category, title, body, key=None, extra=None, bypass_cooldown=Fal
         print('[push] ' + result['skipped'])
         return result
 
+    # piId lets a tap find the right Pi even if two share a name or one
+    # was renamed -- the name alone is how #1's pairing bug happened.
+    data = {'category': category, 'device': CONFIG['name'],
+            'piId': CONFIG.get('pi_id'), **(extra or {})}
     payload = {
         'aps': {'alert': {'title': title, 'body': body}, 'sound': 'default'},
-        # piId lets a tap find the right Pi even if two share a name or one
-        # was renamed -- the name alone is how #1's pairing bug happened.
-        'pilink': {'category': category, 'device': CONFIG['name'],
-                   'piId': CONFIG.get('pi_id'), **(extra or {})},
+        'pilink': data,
+        # expo-notifications exposes a remote push's custom data to the app as
+        # `content.data`, which it reads from a top-level `body` key (Expo's
+        # own push-service convention). Without this mirror, app builds that
+        # only look there see nothing -- which is why tapping a notification
+        # led nowhere.
+        'body': data,
     }
     topic = cfg.get('bundleId', 'com.spencer.pilink')
     changed = False
@@ -844,9 +855,13 @@ def _sentinel_payload(kind='unexpected', label=''):
         title = f'{name} stopped responding'
         body  = ('No response for several minutes, and nothing was scheduled — '
                  'it may have lost power or dropped off the network.')
+    data = {'category': 'presence', 'device': name, 'piId': CONFIG.get('pi_id'),
+            'sentinel': True, 'kind': kind}
+    if kind == 'test' and _SENTINEL_VERIFY.get('active') and _SENTINEL_VERIFY.get('nonce'):
+        data['nonce'] = _SENTINEL_VERIFY['nonce']   # one-time proof of receipt
+    # `body` mirrors `pilink` for expo-notifications -- see push_notify.
     return {'aps': {'alert': {'title': title, 'body': body}, 'sound': 'default'},
-            'pilink': {'category': 'presence', 'device': name, 'piId': CONFIG.get('pi_id'),
-                       'sentinel': True, 'kind': kind}}
+            'pilink': data, 'body': data}
 
 
 def sentinel_send(deadline_sec, kind='unexpected', label='', disarm=False):
@@ -916,9 +931,44 @@ _SENTINEL_LAST_AT = 0
 # silently at least once: a worker that accepted heartbeats and never swept, a
 # token that armed nothing, and an APNs push that Apple accepted and iOS dropped
 # because notifications were switched off for the app.
-_SENTINEL_VERIFY = {'active': False, 'startedAt': 0, 'confirmed': False}
+_SENTINEL_VERIFY = {'active': False, 'startedAt': 0, 'confirmed': False, 'nonce': ''}
 SENTINEL_VERIFY_GRACE = 45    # deliberately short: we want to watch it fire
 SENTINEL_VERIFY_WAIT = 165    # how long to wait for the phone to say it arrived
+
+
+def _sentinel_mark_verified(ts):
+    """Set (or with 0, clear) the 'a test push really arrived' record. Armed is
+    derived from this alone, so every path that makes the proof stale clears it."""
+    cfg = load_sentinel_config()
+    if not cfg:
+        return
+    if ts:
+        cfg['verifiedAt'] = int(ts)
+    else:
+        cfg.pop('verifiedAt', None)
+    try:
+        SENTINEL_CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+        SENTINEL_CONFIG_FILE.chmod(0o600)
+    except Exception:
+        pass
+
+
+def sentinel_ack_test(nonce='', manual=False):
+    """The phone says the test push arrived. Accepted only while a verification
+    is live and only with this run's nonce (a stale or replayed ack fails). The
+    manual fallback needs no nonce but is refused until the test push could have
+    been sent (after the short deadline lapsed). Send receipts never call this."""
+    v = _SENTINEL_VERIFY
+    if not v.get('active'):
+        return False
+    if manual:
+        ok = time.time() - v.get('startedAt', 0) >= SENTINEL_VERIFY_GRACE
+    else:
+        want = v.get('nonce') or ''
+        ok = bool(want) and isinstance(nonce, str) and hmac.compare_digest(want, nonce)
+    if ok:
+        v['confirmed'] = True
+    return ok
 
 
 def _sentinel_health(cfg, device_id=None):
@@ -961,6 +1011,10 @@ def sentinel_status(verified=None):
         # honest answer to "is it working" -- everything else is a proxy for it.
         'verifiedAt':  int((cfg or {}).get('verifiedAt', 0)),
         'verifying':   bool(_SENTINEL_VERIFY['active']),
+        # Armed = a test push with this run's nonce (or the explicit manual
+        # confirm) arrived on this phone; token change/reconfigure clears it.
+        'armed':       bool(cfg and cfg.get('url') and cfg.get('verifiedAt')),
+        'state':       'armed' if (cfg and cfg.get('url') and cfg.get('verifiedAt')) else 'not_verified',
         'error':       '',
     }
     if verified is not None:
@@ -992,7 +1046,9 @@ def sentinel_run_verification(emit, finish):
     cfg = load_sentinel_config()
     dev_id = (cfg or {}).get('id') or CONFIG['name']
 
-    _SENTINEL_VERIFY.update({'active': True, 'startedAt': time.time(), 'confirmed': False})
+    _SENTINEL_VERIFY.update({'active': True, 'startedAt': time.time(), 'confirmed': False,
+                             'nonce': secrets.token_hex(8)})
+    _sentinel_mark_verified(0)    # a retest starts from Not verified
     # Stop beating so the deadline genuinely lapses. Without this the heartbeat
     # keeps pushing it forward and nothing ever fires.
     _SENTINEL_TEST_UNTIL = time.time() + SENTINEL_VERIFY_GRACE + SENTINEL_VERIFY_WAIT
@@ -1012,18 +1068,12 @@ def sentinel_run_verification(emit, finish):
         time.sleep(2)
 
     confirmed = _SENTINEL_VERIFY['confirmed']
-    _SENTINEL_VERIFY['active'] = False
+    _SENTINEL_VERIFY.update({'active': False, 'nonce': ''})
     _SENTINEL_TEST_UNTIL = 0
     sentinel_send(SENTINEL_GRACE_SEC)          # re-arm normally, whatever happened
 
     if confirmed:
-        try:
-            cfg = load_sentinel_config() or {}
-            cfg['verifiedAt'] = int(time.time())
-            SENTINEL_CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
-            SENTINEL_CONFIG_FILE.chmod(0o600)
-        except Exception:
-            pass
+        _sentinel_mark_verified(time.time())
         finish(True, {})
         return
 
@@ -1702,9 +1752,13 @@ def deploy_sentinel_worker(token, emit, name='pilink-sentinel', account_id=None)
     if not ok:
         return False, {'error': f'Could not set the secret. {err}'}
 
+    # Alarm mode needs no cron (scheduled() returns at once, and the cron's KV
+    # list ran 1,440x/day against a 1,000/day free limit). Send an empty list so a
+    # redeploy clears a stale one. Only the KV fallback needs it as its sweeper.
     emit('Scheduling the checks…')
+    crons = [{'cron': '* * * * *'}] if mode == 'kv-lease' else []
     ok, _, err = _cf_api('PUT', f'{acct}/workers/scripts/{name}/schedules', token,
-                         body=[{'cron': '* * * * *'}])
+                         body=crons)
     if not ok:
         return False, {'error': f'Could not schedule the checks. {err}'}
     ok, _, _ = _cf_api('POST', f'{acct}/workers/scripts/{name}/subdomain', token,
@@ -1967,7 +2021,7 @@ def load_agent_status():
     return {'agentRunning': False, 'watchedServices': 0}
 
 # Pre-launch — bumped by hand for now. Real version control comes later.
-VERSION = '0.3.9'
+VERSION = '0.3.22'
 
 def load_config():
     if CONFIG_FILE.exists():
@@ -1975,8 +2029,10 @@ def load_config():
         # Keep the reported version in sync with the code actually running,
         # even though config.json (pi_id/pairing_key/name/model) persists
         # across deploys.
-        if cfg.get('version') != VERSION:
+        _m, _k = get_hardware()
+        if cfg.get('version') != VERSION or cfg.get('model') != _m or cfg.get('kind') != _k:
             cfg['version'] = VERSION
+            cfg['model'], cfg['kind'] = _m, _k
             CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
             CONFIG_FILE.chmod(0o600)
         return cfg
@@ -1984,7 +2040,8 @@ def load_config():
         'pi_id':       secrets.token_hex(8),
         'pairing_key': secrets.token_hex(16),
         'name':        subprocess.getoutput('hostname'),
-        'model':       get_model(),
+        'model':       get_hardware()[0],
+        'kind':        get_hardware()[1],
         'version':     VERSION,
     }
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
@@ -1994,11 +2051,171 @@ def load_config():
     print("\n  Enter these into the PiLink iOS app to pair.\n")
     return cfg
 
-def get_model():
+_DMI_PLACEHOLDERS = {
+    '', 'none', 'n/a', 'unknown', 'default string', 'system product name',
+    'system version', 'to be filled by o.e.m.', 'to be filled by oem',
+    'not specified', 'not applicable', 'type1productconfigid', 'o.e.m.',
+    'system manufacturer', 'default', 'oem',
+}
+_VM_MARKERS = ('qemu', 'kvm', 'vmware', 'virtualbox', 'innotek', 'microsoft corporation',
+               'xen', 'bochs', 'parallels', 'amazon ec2', 'google compute', 'openstack')
+
+def _read_clean(path):
     try:
-        return open('/proc/device-tree/model').read().strip('\x00')
+        with open(path, 'rb') as f:
+            return f.read(256).decode('utf-8', 'replace').replace('\x00', '').strip()
     except Exception:
-        return 'Raspberry Pi'
+        return ''
+
+def _dmi_value(dmi_dir, name):
+    v = _read_clean(os.path.join(dmi_dir, name))
+    return '' if v.lower() in _DMI_PLACEHOLDERS else v
+
+def _dmi_model(dmi_dir):
+    vendor = _dmi_value(dmi_dir, 'sys_vendor')
+    prod = _dmi_value(dmi_dir, 'product_name')
+    ver = _dmi_value(dmi_dir, 'product_version')
+    if vendor.upper().startswith('LENOVO') and ver:
+        prod = ver      # Lenovo: friendly name is in product_version
+    if not prod:
+        vendor = vendor or _dmi_value(dmi_dir, 'board_vendor')
+        prod = _dmi_value(dmi_dir, 'board_name')
+    if not prod:
+        return vendor
+    if vendor.isupper() and len(vendor) > 4:
+        vendor = vendor.title()
+    if vendor and not prod.lower().startswith(vendor.lower()):
+        return f'{vendor} {prod}'
+    return prod
+
+def get_hardware(dt_path='/proc/device-tree/model', dmi_dir='/sys/class/dmi/id',
+                 cpuinfo_path='/proc/cpuinfo'):
+    """(model, kind): kind is raspberry_pi | sbc | pc | vm | unknown. Read-only."""
+    try:
+        dt = _read_clean(dt_path)
+        if dt:
+            return dt, ('raspberry_pi' if 'raspberry pi' in dt.lower() else 'sbc')
+        model = _dmi_model(dmi_dir)
+        ident = ' '.join(_read_clean(os.path.join(dmi_dir, n)).lower()
+                         for n in ('sys_vendor', 'product_name', 'board_vendor'))
+        virtual = any(m in ident for m in _VM_MARKERS) or \
+            ' hypervisor' in _read_clean(cpuinfo_path).lower().replace('\n', ' ')
+        if virtual:
+            return model or f'Virtual machine {platform.machine()}', 'vm'
+        if model:
+            return model, 'pc'
+    except Exception:
+        pass
+    return f'{platform.system()} {platform.machine()}'.strip() or 'Unknown', 'unknown'
+
+def _read_num(path):
+    try:
+        return float(Path(path).read_text().strip())
+    except Exception:
+        return None
+
+def _battery_eta(d, status):
+    """Seconds to empty/full from sysfs: explicit *_now, else energy/power or charge/current."""
+    key = 'time_to_full_now' if status == 'Charging' else 'time_to_empty_now'
+    secs = _read_num(d / key)
+    if secs and secs > 0:
+        return int(secs)
+    if status not in ('Charging', 'Discharging'):
+        return None
+    for now_k, full_k, rate_k in (('energy_now', 'energy_full', 'power_now'),
+                                  ('charge_now', 'charge_full', 'current_now')):
+        now, full, rate = _read_num(d / now_k), _read_num(d / full_k), _read_num(d / rate_k)
+        if now is None or not rate or rate <= 0:
+            continue
+        left = (full - now) if status == 'Charging' and full else now
+        if left > 0:
+            return int(left / rate * 3600)
+    return None
+
+def _power_sysfs(base):
+    out = {}
+    try:
+        entries = sorted(Path(base).iterdir())
+    except Exception:
+        return out
+    for d in entries:
+        try:
+            typ = (d / 'type').read_text().strip()
+            if typ == 'Battery' and 'battery' not in out and (d / 'capacity').exists():
+                status = (d / 'status').read_text().strip() if (d / 'status').exists() else 'Unknown'
+                b = {'percent': int(float((d / 'capacity').read_text())), 'status': status,
+                     'charging': status == 'Charging'}
+                eta = _battery_eta(d, status)
+                if eta:
+                    b['runtimeSeconds'] = eta
+                out['battery'] = b
+            elif typ in ('Mains', 'USB') and (d / 'online').exists():
+                if (d / 'online').read_text().strip() == '1':
+                    out['acOnline'] = True
+                else:
+                    out.setdefault('acOnline', False)
+        except Exception:
+            continue
+    return out
+
+def _power_nut(run=subprocess.run, which=shutil.which):
+    if not which('upsc'):
+        return None
+    try:
+        names = run(['upsc', '-l'], capture_output=True, text=True, timeout=2).stdout.split()
+        if not names:
+            return None
+        txt = run(['upsc', names[0]], capture_output=True, text=True, timeout=2).stdout
+        kv = dict(l.split(': ', 1) for l in txt.splitlines() if ': ' in l)
+        flags = kv.get('ups.status', '').split()
+        ups = {'status': ' '.join(flags), 'onBattery': 'OB' in flags, 'lowBattery': 'LB' in flags}
+        if 'battery.charge' in kv:
+            ups['percent'] = int(float(kv['battery.charge']))
+        if 'battery.runtime' in kv:
+            ups['runtimeSeconds'] = int(float(kv['battery.runtime']))
+        return ups
+    except Exception:
+        return None
+
+def _power_throttle(run=subprocess.run, which=shutil.which):
+    if not which('vcgencmd'):
+        return None
+    try:
+        r = run(['vcgencmd', 'get_throttled'], capture_output=True, text=True, timeout=2).stdout
+        v = int(r.strip().split('=')[1], 16)
+        return {'undervoltageNow': bool(v & 0x1), 'undervoltageSinceBoot': bool(v & 0x10000)}
+    except Exception:
+        return None
+
+def get_power(sys_dir='/sys/class/power_supply', kind=None, run=subprocess.run, which=shutil.which):
+    """Read-only power info or None: sysfs battery/mains, NUT UPS, Pi undervoltage."""
+    out = _power_sysfs(sys_dir)
+    ups = _power_nut(run, which)
+    if ups:
+        out['ups'] = ups
+    if kind == 'raspberry_pi':
+        thr = _power_throttle(run, which)
+        if thr:
+            out['throttle'] = thr
+    # A bare mains flag alone is not worth showing.
+    if not any(k in out for k in ('battery', 'ups', 'throttle')):
+        return None
+    return out
+
+_power_cache = {'ts': 0.0, 'val': None}
+
+def get_power_cached(ttl=15):
+    now = time.time()
+    if now - _power_cache['ts'] >= ttl:
+        try:
+            _power_cache['val'] = get_power(kind=get_hardware()[1])
+        except Exception:
+            _power_cache['val'] = None
+        _power_cache['ts'] = now
+    return _power_cache['val']
+
+def get_model():
+    return get_hardware()[0]
 
 def get_local_ip():
     try:
@@ -2028,6 +2245,239 @@ def get_tailscale_ip():
         return None
 
 CONFIG = load_config()
+
+
+def _sync_name_to_hostname():
+    """Keep CONFIG['name'] equal to the Pi's actual hostname. Returns True if
+    it changed.
+
+    `name` is what this Pi calls itself everywhere: notification titles, the
+    Alerts list, the mDNS advert, Sentinel's messages, auth_ok. It was set ONCE,
+    from the hostname at first start, and never again -- so a Pi renamed
+    Streaming-Pi -> PiLink (in the app, or with hostnamectl) kept signing its
+    notifications "Streaming-Pi" forever. Nothing else ever sets `name`, so the
+    hostname is the truth; this runs at startup, after an in-app rename, and on
+    the mDNS loop's tick so a rename done outside the app is picked up too.
+    """
+    try:
+        current = subprocess.getoutput('hostname').strip()
+    except Exception:
+        return False
+    if not current or current == 'localhost' or current == CONFIG.get('name'):
+        return False
+    old = CONFIG.get('name')
+    CONFIG['name'] = current
+    try:
+        CONFIG_FILE.write_text(json.dumps(CONFIG, indent=2))
+        CONFIG_FILE.chmod(0o600)
+    except Exception as e:
+        print(f'[config] could not save new name: {e}')
+    print(f'[config] name {old!r} -> {current!r} (follows the hostname)')
+    return True
+
+
+_sync_name_to_hostname()
+
+
+# -- IP address (fixed / automatic) --------------------------------------------
+# The privileged part lives in /usr/local/sbin/pilink-network (pilink-network.py,
+# installed root-owned by fix-permissions.sh). This side gathers what it can
+# read unprivileged, hands the helper a request file, and handles the one thing
+# only the server can see: whether the phone reached the Pi at its new address.
+NET_HELPER  = '/usr/local/sbin/pilink-network'
+NET_REQUEST = CONFIG_DIR / 'network_request.json'
+# The provisional change, from the moment it's requested until it's confirmed
+# or dropped: {'method', 'address', 'iface', 'applying', 'deadline', 'applied_at'}.
+# Registered BEFORE the helper runs: the phone can get back in while the switch
+# is still under way, and that has to count.
+_net_pending = {}
+_net_last = {}                       # {'outcome': 'confirmed'|'reverted'|'expired'|'failed', 'error'?} of the last change
+_net_lock = threading.Lock()         # guards _net_pending / _net_last
+_net_run_lock = threading.Lock()     # one helper run at a time
+_net_confirm_lock = threading.Lock() # one confirm decision at a time
+_net_settled = threading.Event()     # cleared while an apply is running
+_net_settled.set()
+NET_BUSY = ('A change is already waiting to be confirmed. Undo it to make a new one, '
+            'or wait -- the Pi puts its old settings back by itself when the timer runs out.')
+
+
+def _net_helper(request, timeout=150):
+    """Run the root helper with `request`. Returns its JSON reply, or
+    {'ok': False, 'error': ...} explaining why it couldn't be run."""
+    if not os.path.exists(NET_HELPER):
+        return {'ok': False, 'missing': True,
+                'error': "This Pi doesn't have PiLink's network helper yet. "
+                         'Deploy the server again (or run sudo bash ~/.pilink/fix-permissions.sh).'}
+    tmp = NET_REQUEST.with_suffix('.tmp')
+    with _net_run_lock:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as fh:
+            json.dump(request, fh)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, NET_REQUEST)
+        try:
+            r = subprocess.run(['sudo', '-n', NET_HELPER], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {'ok': False, 'error': 'The network helper took too long to answer.'}
+    lines = [ln for ln in (r.stdout or '').splitlines() if ln.strip()]
+    try:
+        return json.loads(lines[-1])
+    except (IndexError, ValueError):
+        err = (r.stderr or '').strip()
+        if 'password is required' in err or 'not allowed' in err:
+            return {'ok': False, 'missing': True,
+                    'error': 'PiLink is not allowed to change the network yet. '
+                             'Run sudo bash ~/.pilink/fix-permissions.sh on the Pi.'}
+        return {'ok': False, 'error': err[-300:] or 'The network helper gave no answer.'}
+
+
+def _net_dns(iface):
+    try:
+        r = subprocess.run(['resolvectl', 'dns', iface], capture_output=True, text=True, timeout=5)
+        found = re.findall(r'\b(\d{1,3}(?:\.\d{1,3}){3})\b', r.stdout.split(':', 1)[-1])
+        if found:
+            return found
+    except Exception:
+        pass
+    try:
+        out = []
+        for line in Path('/etc/resolv.conf').read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == 'nameserver' and not parts[1].startswith('127.'):
+                out.append(parts[1])
+        return out
+    except Exception:
+        return []
+
+
+def _net_info():
+    """What the app shows: each real interface, its addresses (and whether
+    they came from DHCP), the default route, and DNS. Read without privileges."""
+    def j(argv):
+        try:
+            return json.loads(subprocess.run(argv, capture_output=True, text=True, timeout=10).stdout or '[]')
+        except Exception:
+            return []
+    routes = j(['ip', '-j', '-4', 'route', 'show', 'default'])
+    gw = routes[0].get('gateway') if routes else None
+    gw_dev = routes[0].get('dev') if routes else None
+    ifaces = []
+    for link in j(['ip', '-j', '-4', 'addr']):
+        name = link.get('ifname', '')
+        if name == 'lo' or name.startswith(('tailscale', 'docker', 'veth', 'br-', 'virbr', 'wg')):
+            continue
+        addrs = [{'address': a.get('local'), 'prefix': a.get('prefixlen'), 'dynamic': bool(a.get('dynamic'))}
+                 for a in link.get('addr_info', []) if a.get('family') == 'inet']
+        try:
+            mac = Path(f'/sys/class/net/{name}/address').read_text().strip()
+        except Exception:
+            mac = ''
+        ifaces.append({'name': name, 'kind': 'wifi' if os.path.isdir(f'/sys/class/net/{name}/wireless') else 'ethernet',
+                       'mac': mac, 'addresses': addrs, 'isDefault': name == gw_dev,
+                       'dns': _net_dns(name) if addrs else []})
+    return {'interfaces': ifaces, 'gateway': gw, 'defaultIface': gw_dev}
+
+
+def _net_current():
+    """The change waiting to be confirmed, if it's still live. Past its deadline
+    the helper's own timer has already put the old settings back."""
+    with _net_lock:
+        p = dict(_net_pending)
+        dl = p.get('deadline')
+        if p and not p.get('applying') and dl and time.time() > dl + 5:
+            _net_pending.clear()
+            _net_last.clear()
+            _net_last['outcome'] = 'expired'
+            return {}
+        return p
+
+
+def _net_proves_change(p, local_ip):
+    """Does a client that reached the Pi at `local_ip` show the change works?
+    Reaching it at the NEW address does -- and so does reaching it over
+    Tailscale, which only works if routing and DNS work too. Any address does
+    for a switch to automatic: the router decides that one."""
+    if p.get('method') == 'dhcp' or (local_ip and local_ip == p.get('address')):
+        return True
+    try:
+        return ipaddress.IPv4Address(local_ip) in ipaddress.IPv4Network('100.64.0.0/10')
+    except ValueError:
+        return False
+
+
+def _net_confirm(why, local_ip=None):
+    """Keep the provisional change.
+
+    One decision at a time: the app's confirm and the auto-confirm on auth can
+    both arrive, and the second must not mistake the first's success for a
+    change the Pi already undid. Returns the helper's reply, or
+    {'ok': True, 'already': True} if it was confirmed a moment ago."""
+    with _net_confirm_lock:
+        p = _net_current()
+        if not p and _net_last.get('outcome') == 'confirmed':
+            return {'ok': True, 'already': True}
+        if not p and _net_last.get('outcome') == 'failed':
+            return {'ok': False, 'error': _net_last.get('error') or 'The change could not be made.'}
+        if p and local_ip is not None and not _net_proves_change(p, local_ip):
+            print(f'[network] not confirming: client is at {local_ip}, the change is to {p.get("address")}')
+            return {'ok': True, 'ignored': True}
+        r = _net_helper({'action': 'confirm'})
+        if not r.get('ok'):
+            return r
+        with _net_lock:
+            _net_pending.clear()
+            _net_last.clear()
+            _net_last['outcome'] = 'confirmed' if r.get('confirmed', True) else 'reverted'
+        if r.get('confirmed', True):
+            print(f'[network] change confirmed ({why})')
+            broadcast({'type': 'network_confirmed'})
+        else:
+            # Nothing was waiting: the timer (or a reboot) already put the old
+            # settings back. Say so rather than claiming a confirm.
+            print(f'[network] confirm came too late ({why}); the old settings are back')
+            broadcast({'type': 'network_reverted'})
+        return r
+
+
+def _net_maybe_confirm(local_ip, session=None):
+    """Called when a client authenticates while a change is pending.
+
+    A client that got in mid-switch is judged once the switch is done, and
+    only if its connection survived it."""
+    _net_settled.wait(160)
+    p = _net_current()
+    if not p or p.get('applying'):
+        return
+    if session is not None and not getattr(session, 'authed', False):
+        return
+    if _net_proves_change(p, local_ip):
+        _net_confirm(f'client reached the Pi at {local_ip}', local_ip)
+
+
+def _net_sync(hp):
+    """Line our record up with the helper's -- the helper is what actually
+    reverts, so it's the truth. `hp` is its status['pending'].
+
+    Returns 'adopted' if it has a change we didn't know about (the server
+    restarted mid-change), 'gone' if a change we were waiting on is no longer
+    there (its timer ran, or the helper undid a stale one), else None."""
+    with _net_lock:
+        if _net_pending.get('applying'):
+            return None                       # mid-apply: ours is ahead of the helper's
+        if not hp:
+            if _net_pending:
+                _net_pending.clear()
+                _net_last.clear()
+                _net_last['outcome'] = 'reverted'
+                return 'gone'
+            return None
+        if not _net_pending:
+            spec = hp.get('spec') or {}
+            _net_pending.update({'method': spec.get('method'), 'address': spec.get('address'),
+                                 'iface': spec.get('iface'), 'applying': False,
+                                 'deadline': hp.get('deadline'), 'applied_at': 0})
+            return 'adopted'
+    return None
 
 # Registry of authenticated sessions so the event-pusher can broadcast to phones.
 ACTIVE_SESSIONS = set()
@@ -2271,6 +2721,180 @@ def restore_leds():
         except Exception as e:
             print(f'[led] restore {name} failed: {e}')
 
+IDENTIFY_DEFAULT_S = 10
+IDENTIFY_MAX_S = 30
+_identify_lock = threading.Lock()
+_identify = {'leds': {}, 'timer': None, 'soft': {}, 'stop': None, 'thread': None}
+IDENTIFY_SOFT_S = 0.4
+
+
+def _identify_seconds(value):
+    """Clamp the app's requested blink time to 1..IDENTIFY_MAX_S; junk gets the default."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return IDENTIFY_DEFAULT_S
+    return int(max(1, min(IDENTIFY_MAX_S, value)))
+
+
+_IDENTIFY_ACT_RE = re.compile(r'(^|[^a-z])act([^a-z]|$)')
+_IDENTIFY_SKIP = ('lock', 'backlight', 'mute', 'kbd', 'input')
+
+
+def _identify_led_names():
+    """Pick the LEDs to blink: the activity LED on a Pi (ACT, led0, or a name with a
+    standalone 'act'), else every *::lan port light, else phy*-led or any other
+    writable LED that is not a keyboard/backlight indicator. Returns (names, kind)."""
+    try:
+        entries = sorted(os.listdir(LED_ROOT))
+    except OSError:
+        raise FileNotFoundError(f'{LED_ROOT} is not present on this machine')
+    for want in ('ACT', 'led0'):
+        if want in entries:
+            return [want], 'activity'
+    act = [n for n in entries if _IDENTIFY_ACT_RE.search(n.lower())]
+    if act:
+        return act[:1], 'activity'
+    lan = [n for n in entries if n.endswith('::lan')]
+    if lan:
+        return lan, 'network'
+    ok = [n for n in entries if not any(k in n.lower() for k in _IDENTIFY_SKIP)
+          and os.access(os.path.join(LED_ROOT, n, 'trigger'), os.W_OK)]
+    ok.sort(key=lambda n: not n.startswith('phy'))
+    if ok:
+        return ok[:1], 'other'
+    raise FileNotFoundError('No LED on this machine that Identify can blink')
+
+
+def _led_active_trigger(base):
+    """The currently selected trigger, i.e. the bracketed word in the trigger file."""
+    try:
+        for t in open(os.path.join(base, 'trigger')).read().split():
+            if t.startswith('[') and t.endswith(']'):
+                return t[1:-1]
+    except OSError:
+        pass
+    return 'none'
+
+
+def _identify_restore_one(name):
+    """Put one LED back to its saved trigger and brightness, then forget it."""
+    saved = _identify['leds'].pop(name, None)
+    if saved is None:
+        return
+    trigger, brightness = saved
+    try:
+        set_led(name, trigger, persist=False)
+        if trigger == 'none':
+            _write_led_attr(_led_base(name), 'brightness', str(brightness))
+    except Exception as e:
+        print(f'[led] identify restore {name} failed: {e}')
+
+
+def _identify_restore_locked():
+    """Put every LED back exactly as found. Caller holds _identify_lock."""
+    timer = _identify['timer']
+    if timer is not None:
+        timer.cancel()
+    _identify['timer'] = None
+    _identify_stop_blinker()
+    names = list(_identify['leds'])
+    for name in names:
+        _identify_restore_one(name)
+
+
+def _identify_stop_blinker():
+    """Stop the software-blink thread (if any) and wait for it, so it cannot write
+    brightness after the LEDs are restored."""
+    ev, th = _identify['stop'], _identify['thread']
+    _identify['soft'] = {}
+    _identify['stop'] = _identify['thread'] = None
+    if ev is not None:
+        ev.set()
+    if th is not None:
+        th.join(2)
+
+
+def _identify_blink_loop(stop, soft):
+    """Toggle each software-blinked LED between 0 and max_brightness until stopped.
+    `soft` is the live dict {name: max_brightness}; one thread serves every call."""
+    on = False
+    while not stop.wait(IDENTIFY_SOFT_S):
+        on = not on
+        for name, top in list(soft.items()):
+            try:
+                _write_led_attr(_led_base(name), 'brightness', str(top if on else 0))
+            except Exception:
+                pass
+
+
+def _identify_blink_on(name):
+    """Start blinking one LED: hardware `timer` trigger if it has one, else software."""
+    base = _led_base(name)
+    if 'timer' in _led_triggers(base):
+        set_led(name, 'timer', persist=False)
+        return
+    try:
+        top = int(open(os.path.join(base, 'max_brightness')).read().strip()) or 1
+    except (OSError, ValueError):
+        top = 1
+    set_led(name, 'none', persist=False)
+    _write_led_attr(base, 'brightness', str(top))
+    _identify['soft'][name] = top
+
+
+def _identify_ensure_blinker():
+    if _identify['soft'] and _identify['thread'] is None:
+        ev = threading.Event()
+        th = threading.Thread(target=_identify_blink_loop, args=(ev, _identify['soft']), daemon=True)
+        _identify['stop'], _identify['thread'] = ev, th
+        th.start()
+
+
+def identify_stop():
+    with _identify_lock:
+        _identify_restore_locked()
+
+
+def _identify_remember(name):
+    base = _led_base(name)
+    try:
+        brightness = int(open(os.path.join(base, 'brightness')).read().strip())
+    except (OSError, ValueError):
+        brightness = 0
+    _identify['leds'][name] = (_led_active_trigger(base), brightness)
+
+
+def identify_start(seconds):
+    """Blink the chosen LEDs together for `seconds`, then restore them. A second call
+    while one is running restarts the countdown but keeps the ORIGINAL state of each
+    LED, so none can be left blinking or stuck on the blink trigger.
+    Returns (names that blinked, kind, seconds)."""
+    seconds = _identify_seconds(seconds)
+    with _identify_lock:
+        names, kind = _identify_led_names()
+        if _identify['timer'] is not None:
+            _identify['timer'].cancel()
+        blinked, first_err = [], None
+        for name in names:
+            try:
+                if name not in _identify['leds']:
+                    _identify_remember(name)
+                _identify_blink_on(name)
+                blinked.append(name)
+            except Exception as e:
+                first_err = first_err or e
+                _identify['soft'].pop(name, None)
+                _identify_restore_one(name)
+        if not blinked:
+            _identify_restore_locked()
+            raise first_err
+        _identify_ensure_blinker()
+        timer = threading.Timer(seconds, identify_stop)
+        timer.daemon = True
+        _identify['timer'] = timer
+        timer.start()
+    return blinked, kind, seconds
+
+
 def get_stats():
     cpu  = psutil.cpu_percent(interval=0.2)
     mem  = psutil.virtual_memory()
@@ -2295,7 +2919,7 @@ def get_stats():
                 iface = name
                 break
     net = psutil.net_io_counters()
-    return {
+    stats = {
         'cpuPercent':    round(cpu, 1),
         'ramPercent':    round(mem.percent, 1),
         'ramUsedGb':     round(mem.used / 1e9, 2),
@@ -2311,6 +2935,10 @@ def get_stats():
         'online': True,
         'lastSeen': int(time.time() * 1000),
     }
+    power = get_power_cached()
+    if power:
+        stats['power'] = power
+    return stats
 
 def list_files(path):
     try:
@@ -2411,6 +3039,64 @@ def _pip_outdated():
     data = json.loads(r.stdout or '[]')
     return [{'name': d.get('name', ''), 'old': d.get('version', ''),
              'new': d.get('latest_version', '')} for d in data]
+
+def _pkg_key(name):
+    """pip treats Foo_Bar, foo-bar and foo.bar as one package (PEP 503)."""
+    return re.sub(r'[-_.]+', '-', name).lower()
+
+def _valid_pkg_name(name):
+    """A package name the app may ask us to upgrade. Rejects anything pip could
+    read as an option (a leading '-') or that isn't a plain distribution name."""
+    return isinstance(name, str) and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', name))
+
+def _pip_installed():
+    """{normalised name: version} for the PiLink venv. Local only -- no PyPI
+    round trip, so it's fast enough to run before and after an upgrade."""
+    pip = _PIP_BIN if os.path.exists(_PIP_BIN) else 'pip3'
+    try:
+        r = subprocess.run([pip, 'list', '--format=json'], capture_output=True, text=True, timeout=60)
+        return {_pkg_key(d['name']): d.get('version', '') for d in json.loads(r.stdout or '[]')}
+    except Exception:
+        return {}
+
+def _pip_hold_reason(name, log):
+    """Why pip left `name` where it was, from its own output where possible."""
+    key = _pkg_key(name)
+    for line in log:
+        low = line.lower()
+        # "foo 1.0 requires bar<2, but you have bar 2.1 which is incompatible."
+        if 'requires' in low and 'but you have' in low and key in _pkg_key(low):
+            return line.strip()[:200]
+    for line in log:
+        if line.lower().startswith('error') and key in _pkg_key(line):
+            return line.strip()[:200]
+    return ('pip kept this version. Another installed package most likely requires '
+            'it to stay below the newest release.')
+
+def _apt_hold_reasons(log):
+    """{package: reason} for packages apt listed as kept back or phased."""
+    reasons, section = {}, None
+    for line in log:
+        low = line.lower()
+        if 'have been kept back' in low:
+            section = ('Needs new dependencies, which `apt upgrade` will not install. '
+                       'A full upgrade (sudo apt full-upgrade) would.')
+            continue
+        if 'deferred due to phasing' in low:
+            section = 'Ubuntu is rolling this update out gradually. It will install on its own later.'
+            continue
+        if section and line.startswith(' '):
+            for name in line.split():
+                reasons[name] = section
+        else:
+            section = None
+    return reasons
+
+def _last_meaningful(log):
+    for line in reversed(log):
+        if line.strip():
+            return line.strip()[:300]
+    return 'The update failed.'
 
 def _pkg_display(items):
     return [f"{i['name']}  {i['old']} \u2192 {i['new']}" if i.get('old') and i.get('new')
@@ -2892,6 +3578,642 @@ def icloud_register_loop():
             print(f'[icloud] {e}')
         time.sleep(60)
 
+# -- Config backup / restore ---------------------------------------------------
+# User-authored config only, by explicit per-section allowlist. Secrets (pairing
+# key, push tokens, APNs key, sentinel nonces, tailnet keys, github token) live in
+# other files and are never read here. Import validates everything, snapshots the
+# current files, then writes atomically; the schedulers re-read their files on
+# every tick, so nothing needs restarting.
+BACKUP_SCHEMA     = 1
+BACKUP_MAX_BYTES  = 256 * 1024
+BACKUP_SNAPSHOT_FILE = CONFIG_DIR / 'config_import_snapshot.json'
+_BACKUP_SECTIONS  = ('schedules', 'thresholds', 'agent_config', 'managed_services')
+_SCHED_BACKUP_KEYS = ('id', 'deviceId', 'label', 'type', 'cronExpression', 'humanReadable',
+                      'enabled', 'scriptPath', 'command', 'durationSeconds')
+_SCHED_TYPES      = ('reboot', 'script', 'shutdown', 'update', 'custom')
+_SCHED_CARRY      = ('lastRun', 'execHistory', 'runLog', 'lastResult')   # Pi-owned history
+_THRESHOLD_KEYS   = ('cpuWarnPct', 'ramWarnPct', 'tempWarnC', 'diskWarnPct')
+_AGENT_BOUNDS     = {'escalationThreshold': (1, 100), 'escalationCooldownMinutes': (0, 1440)}
+
+
+def _backup_files() -> dict:
+    return {'schedules': SCHED_FILE, 'thresholds': THRESHOLDS_FILE,
+            'agent_config': AGENT_CONFIG_FILE, 'managed_services': MANAGED_SVC_FILE}
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _clean_thresholds(raw) -> dict:
+    """Shared by set_thresholds and config_import: numeric, 0 < v <= 1000."""
+    if not isinstance(raw, dict):
+        raise ValueError('thresholds must be an object')
+    out = {}
+    for k in _THRESHOLD_KEYS:
+        v = raw.get(k)
+        if not v:
+            continue
+        if not _is_num(v) or not 0 < v <= 1000:
+            raise ValueError(f'thresholds.{k} must be a number between 0 and 1000')
+        out[k] = v
+    return out
+
+
+def _clean_agent_config(raw) -> dict:
+    """Shared by set_agent_config and config_import; unknown keys are dropped."""
+    if not isinstance(raw, dict):
+        raise ValueError('agent_config must be an object')
+    out = {}
+    for k, v in raw.items():
+        if k not in ALLOWED_AGENT_KEYS:
+            continue
+        if k in _AGENT_BOUNDS:
+            lo, hi = _AGENT_BOUNDS[k]
+            if not _is_num(v) or not lo <= v <= hi:
+                raise ValueError(f'agent_config.{k} must be a number between {lo} and {hi}')
+        elif not isinstance(v, bool):
+            raise ValueError(f'agent_config.{k} must be true or false')
+        out[k] = v
+    return out
+
+
+def _clean_schedule(s) -> dict:
+    if not isinstance(s, dict):
+        raise ValueError('each schedule must be an object')
+    out = {k: s[k] for k in _SCHED_BACKUP_KEYS if k in s}
+    sid = out.get('id')
+    if not isinstance(sid, str) or not sid or len(sid) > 128:
+        raise ValueError('schedule id must be a non-empty string')
+    if out.get('type') not in _SCHED_TYPES:
+        raise ValueError(f'schedule {sid}: unknown type')
+    if not _cron_valid(out.get('cronExpression')):
+        raise ValueError(f'schedule {sid}: invalid cron expression')
+    for k in ('deviceId', 'label', 'humanReadable', 'scriptPath', 'command'):
+        if k in out and not (isinstance(out[k], str) and len(out[k]) <= 4096):
+            raise ValueError(f'schedule {sid}: {k} must be a string')
+    if 'enabled' in out and not isinstance(out['enabled'], bool):
+        raise ValueError(f'schedule {sid}: enabled must be true or false')
+    if 'durationSeconds' in out and (not _is_num(out['durationSeconds'])
+                                     or not 0 <= out['durationSeconds'] <= 604800):
+        raise ValueError(f'schedule {sid}: durationSeconds out of range')
+    return out
+
+
+def config_export(include_commands=False) -> dict:
+    """Current user config as a backup document. Plain projections, no validation,
+    so a legacy oddity can never stop the user taking a backup. Schedule command
+    text can hold passwords, so it is left out unless explicitly asked for."""
+    keys = [k for k in _SCHED_BACKUP_KEYS if include_commands or k != 'command']
+    with _sched_lock:
+        scheds = [{k: s[k] for k in keys if k in s}
+                  for s in load_schedules() if isinstance(s, dict)]
+    th = load_thresholds()
+    ag = load_agent_config()
+    return {'schema': BACKUP_SCHEMA, 'server_version': VERSION,
+            'commandsIncluded': bool(include_commands),
+            'created': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'data': {'schedules': scheds,
+                     'thresholds': {k: th[k] for k in _THRESHOLD_KEYS if th.get(k)},
+                     'agent_config': {k: ag[k] for k in ALLOWED_AGENT_KEYS if k in ag},
+                     'managed_services': sorted(load_managed_units())}}
+
+
+def _reject_unknown_keys(name, raw, allowed):
+    extra = set(raw) - set(allowed) if isinstance(raw, dict) else set()
+    if extra:
+        raise ValueError(f'unknown {name} keys: {", ".join(sorted(map(str, extra)))}')
+
+
+def config_validate(backup) -> dict:
+    """Return the cleaned {section: value} for a backup, or raise ValueError.
+    Nothing is written; unknown sections or keys are errors, not ignored."""
+    if not isinstance(backup, dict):
+        raise ValueError('backup must be an object')
+    if len(json.dumps(backup)) > BACKUP_MAX_BYTES:
+        raise ValueError(f'backup is larger than {BACKUP_MAX_BYTES // 1024} KB')
+    if backup.get('schema') != BACKUP_SCHEMA or isinstance(backup.get('schema'), bool):
+        raise ValueError(f'unsupported backup schema (expected {BACKUP_SCHEMA})')
+    data = backup.get('data')
+    if not isinstance(data, dict) or not data:
+        raise ValueError('backup has no data')
+    _reject_unknown_keys('section', data, _BACKUP_SECTIONS)
+    out = {}
+    if 'schedules' in data:
+        raw = data['schedules']
+        if not isinstance(raw, list) or len(raw) > 500:
+            raise ValueError('schedules must be a list of at most 500')
+        out['schedules'] = [_clean_schedule(s) for s in raw]
+        ids = [s['id'] for s in out['schedules']]
+        if len(set(ids)) != len(ids):
+            raise ValueError('duplicate schedule ids')
+    if 'thresholds' in data:
+        _reject_unknown_keys('threshold', data['thresholds'], _THRESHOLD_KEYS)
+        out['thresholds'] = _clean_thresholds(data['thresholds'])
+    if 'agent_config' in data:
+        _reject_unknown_keys('agent_config', data['agent_config'], ALLOWED_AGENT_KEYS)
+        out['agent_config'] = _clean_agent_config(data['agent_config'])
+    if 'managed_services' in data:
+        raw = data['managed_services']
+        if not isinstance(raw, list) or len(raw) > 200 or not all(
+                isinstance(u, str) and _valid_unit(u) for u in raw):
+            raise ValueError('managed_services must be a list of valid unit names')
+        out['managed_services'] = sorted(set(raw))
+    return out
+
+
+def _section_diff(old, new) -> dict:
+    def keyed(v):
+        if isinstance(v, list):
+            return {(x.get('id') if isinstance(x, dict) else x): x for x in v}
+        return dict(v)
+    a, b = keyed(old), keyed(new)
+    return {'added': len(b.keys() - a.keys()), 'removed': len(a.keys() - b.keys()),
+            'changed': sum(1 for k in a.keys() & b.keys() if a[k] != b[k])}
+
+
+def _resolve_commands(scheds: list):
+    """Backups omit command text by default. Keep the Pi's own command for an id
+    it already has; a new custom/script schedule left with nothing to run is
+    imported disabled. Returns (rows, count disabled)."""
+    cur = {s.get('id'): s for s in load_schedules() if isinstance(s, dict)}
+    rows, disabled = [], 0
+    for s in scheds:
+        row = dict(s)
+        old = cur.get(s['id'], {})
+        if 'command' not in row and old.get('command'):
+            row['command'] = old['command']
+        if (row['type'] in ('custom', 'script') and not row.get('command')
+                and not row.get('scriptPath') and row.get('enabled', True)):
+            row['enabled'] = False
+            disabled += 1
+        rows.append(row)
+    return rows, disabled
+
+
+def _config_texts(cleaned: dict) -> dict:
+    """File text to write for each section in `cleaned` (schedules keep the Pi's
+    own run history for ids that already exist; nextRun is recomputed)."""
+    texts = {}
+    if 'schedules' in cleaned:
+        cur = {s.get('id'): s for s in load_schedules() if isinstance(s, dict)}
+        rows = []
+        for row in _resolve_commands(cleaned['schedules'])[0]:
+            nxt = _cron_next(row['cronExpression'], time.time())
+            row['nextRun'] = nxt * 1000 if nxt else 0
+            old = cur.get(row['id'], {})
+            row.update({k: old[k] for k in _SCHED_CARRY if k in old})
+            rows.append(row)
+        texts['schedules'] = json.dumps(rows, indent=2)
+    if 'thresholds' in cleaned:
+        texts['thresholds'] = json.dumps(cleaned['thresholds'], indent=2)
+    if 'agent_config' in cleaned:
+        texts['agent_config'] = json.dumps({**load_agent_config(), **cleaned['agent_config']}, indent=2)
+    if 'managed_services' in cleaned:
+        texts['managed_services'] = json.dumps({'units': cleaned['managed_services']}, indent=2)
+    return texts
+
+
+def _atomic_write_text(path, text):
+    tmp = Path(str(path) + '.tmp')
+    tmp.write_text(text)
+    tmp.chmod(0o600)
+    os.replace(tmp, path)
+
+
+def _write_config_files(texts: dict):
+    """texts: {section: text or None (= remove the file)}."""
+    files = _backup_files()
+    for section, text in texts.items():
+        if text is None:
+            files[section].unlink(missing_ok=True)
+        else:
+            _atomic_write_text(files[section], text)
+
+
+def config_import(backup, dry_run=True) -> dict:
+    """Validate, then (unless dry_run) snapshot + write. Raises ValueError for a
+    bad backup; in that case, and for dry_run, no file is touched."""
+    cleaned = config_validate(backup)
+    current = config_export(bool(backup.get('commandsIncluded')))['data']
+    summary = {s: _section_diff(current[s], cleaned[s]) for s in cleaned}
+    if 'schedules' in cleaned:
+        summary['schedules']['disabledNoCommand'] = _resolve_commands(cleaned['schedules'])[1]
+    if dry_run:
+        return {'ok': True, 'dry_run': True, 'summary': summary,
+                'undoAvailable': BACKUP_SNAPSHOT_FILE.exists()}
+    with _sched_lock:
+        texts = _config_texts(cleaned)
+        prior = {s: (p.read_text() if p.exists() else None) for s, p in _backup_files().items()}
+        _atomic_write_text(BACKUP_SNAPSHOT_FILE, json.dumps(
+            {'created': int(time.time()), 'files': prior}))
+        try:
+            _write_config_files(texts)
+        except Exception:
+            _write_config_files(prior)   # best-effort: never leave a mix
+            raise
+    return {'ok': True, 'dry_run': False, 'summary': summary, 'undoAvailable': True}
+
+
+def config_import_undo() -> dict:
+    """Put back the files as they were before the last real import."""
+    with _sched_lock:
+        try:
+            prior = json.loads(BACKUP_SNAPSHOT_FILE.read_text())['files']
+            if set(prior) - set(_BACKUP_SECTIONS) or not all(
+                    v is None or isinstance(v, str) for v in prior.values()):
+                raise ValueError('bad snapshot')
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ValueError('no import to undo')
+        _write_config_files(prior)
+    return {'ok': True}
+
+
+# -- Doctor events (read-only view of the root-owned pilink-doctor log).
+#    The path is a constant (env override is server-side only, never from a client).
+DOCTOR_EVENTS_FILE = Path(os.environ.get('PILINK_DOCTOR_EVENTS') or '/var/log/pilink-doctor/doctor_events.jsonl')
+DOCTOR_TAIL_BYTES = 256 * 1024
+DOCTOR_FIELD_CAP = 500
+DOCTOR_FIELDS = ('ts', 'check', 'result', 'action', 'detail')
+
+
+def _doctor_clean(ev):
+    out = {}
+    for k in DOCTOR_FIELDS:
+        v = ev.get(k)
+        if k == 'ts':
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[k] = v
+        elif isinstance(v, str):
+            out[k] = v[:DOCTOR_FIELD_CAP]
+    return out
+
+
+def read_doctor_events(limit=50, path=None, tail_bytes=DOCTOR_TAIL_BYTES):
+    """{installed, events (newest first), truncated?}. Raises OSError on I/O trouble."""
+    try:
+        limit = max(1, min(200, int(limit)))
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        f = open(path or DOCTOR_EVENTS_FILE, 'rb')
+    except (FileNotFoundError, NotADirectoryError):
+        return {'installed': False, 'events': []}
+    with f:
+        size = f.seek(0, os.SEEK_END)
+        start = max(0, size - tail_bytes)
+        f.seek(start)
+        data = f.read(tail_bytes)
+    lines = data.split(b'\n')
+    if start > 0:
+        lines = lines[1:]  # first line is almost certainly cut mid-record
+    events = []
+    for raw in reversed(lines):
+        try:
+            ev = json.loads(raw.decode('utf-8', 'replace'))
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            clean = _doctor_clean(ev)
+            if clean:
+                events.append(clean)
+    res = {'installed': True, 'events': events[:limit]}
+    if start > 0 or len(events) > limit:
+        res['truncated'] = True
+    return res
+
+
+# -- Internet outage log. A background asyncio loop probes two public TCP targets
+#    every OUTAGE_INTERVAL s; down only if BOTH fail, and an outage opens after
+#    OUTAGE_DOWN_AFTER consecutive down probes (start = first failed probe). No default
+#    route = a local LAN problem, never logged as an ISP outage. Stored in
+#    ~/.pilink/outages.json (0600); an outage open across a restart is closed at the
+#    last probe that saw it down.
+OUTAGE_FILE = CONFIG_DIR / 'outages.json'
+OUTAGE_INTERVAL = 30
+OUTAGE_PROBE_TIMEOUT = 3
+OUTAGE_TARGETS = (('1.1.1.1', 443), ('8.8.8.8', 53))
+OUTAGE_DOWN_AFTER = 2
+OUTAGE_KEEP_SECS = 90 * 86400
+OUTAGE_MAX = 2000
+OUTAGE_TRACKER = None
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _outage_clean(o):
+    if isinstance(o, dict) and _is_num(o.get('start')) and _is_num(o.get('end')) and o['end'] >= o['start']:
+        return {'start': o['start'], 'end': o['end'], 'seconds': round(o['end'] - o['start'])}
+    return None
+
+
+class OutageTracker:
+    def __init__(self, path=None):
+        self.path = path or OUTAGE_FILE
+        self.lock = threading.Lock()
+        self.outages = []
+        self.open = None       # {'start', 'last'} while an outage is in progress
+        self.fails = 0         # consecutive down probes so far
+        self.pending = None    # ts of the first failed probe of the current run
+        self.probing = False
+        self._load()
+
+    def _load(self):
+        try:
+            data = json.loads(Path(self.path).read_text())
+        except (OSError, ValueError):
+            data = {}
+        items = data.get('outages') if isinstance(data, dict) else None
+        self.outages = [c for c in map(_outage_clean, items or []) if c]
+        op = data.get('open') if isinstance(data, dict) else None
+        if isinstance(op, dict) and _is_num(op.get('start')):
+            last = op['last'] if _is_num(op.get('last')) else op['start']
+            self._close(op['start'], max(last, op['start']), time.time())
+            self._save()
+
+    def _save(self):
+        try:
+            _atomic_write_text(self.path, json.dumps({'outages': self.outages, 'open': self.open}))
+        except OSError as e:
+            print(f'[outage] could not save: {e}')
+
+    def _close(self, start, end, now):
+        entry = {'start': start, 'end': end, 'seconds': round(end - start)}
+        self.outages.append(entry)
+        keep = [o for o in self.outages if o['end'] >= now - OUTAGE_KEEP_SECS]
+        self.outages = keep[-OUTAGE_MAX:]
+        return entry
+
+    def _finish(self, end, now):
+        entry = self._close(self.open['start'], end, now)
+        self.open = None
+        self._save()
+        return entry
+
+    def observe(self, up, now):
+        """Feed one probe result. Returns the outage entry if this probe ended one."""
+        with self.lock:
+            self.probing = True
+            if up:
+                self.fails, self.pending = 0, None
+                return self._finish(now, now) if self.open else None
+            if self.open:
+                self.open['last'] = now
+                self._save()
+                return None
+            self.fails += 1
+            if self.fails == 1:
+                self.pending = now
+            if self.fails >= OUTAGE_DOWN_AFTER:
+                self.open = {'start': self.pending, 'last': now}
+                self._save()
+            return None
+
+    def link_lost(self, now):
+        """No default route: a local problem. Stop counting; end any open outage."""
+        with self.lock:
+            self.probing = False
+            self.fails, self.pending = 0, None
+            return self._finish(now, now) if self.open else None
+
+    def snapshot(self):
+        with self.lock:
+            cur = {'down': self.open is not None}
+            if self.open:
+                cur['since'] = self.open['start']
+            return {'current': cur, 'outages': list(self.outages), 'probing': self.probing}
+
+
+def _has_default_route(path='/proc/net/route'):
+    try:
+        with open(path) as fh:
+            for line in list(fh)[1:]:
+                f = line.split()
+                if len(f) > 3 and f[1] == '00000000' and int(f[3], 16) & 1:
+                    return True
+    except (OSError, ValueError):
+        return True  # cannot tell: probe anyway
+    return False
+
+
+async def _tcp_ok(host, port):
+    try:
+        _r, w = await asyncio.wait_for(asyncio.open_connection(host, port), OUTAGE_PROBE_TIMEOUT)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    w.close()
+    return True
+
+
+async def _probe_internet():
+    return any(await asyncio.gather(*(_tcp_ok(h, p) for h, p in OUTAGE_TARGETS)))
+
+
+def _fmt_outage_secs(s):
+    s = int(round(s))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f'{h}h {m}m'
+    return f'{m}m {sec}s' if m else f'{sec}s'
+
+
+def _outage_message(entry):
+    hm = lambda t: time.strftime('%H:%M', time.localtime(t))  # noqa: E731
+    return (f"Internet was down {_fmt_outage_secs(entry['seconds'])} "
+            f"({hm(entry['start'])}-{hm(entry['end'])})")
+
+
+def _outage_notify(entry):
+    msg = _outage_message(entry)
+    record_alert('internet', 'Internet outage', msg, key=f"outage:{entry['start']}", message=msg)
+
+
+async def outage_step(tracker, probe=None, route=None, now=None, notify=None):
+    """One tick: probe (or note a lost link) and raise an alert if an outage just ended."""
+    now = time.time() if now is None else now
+    if (route or _has_default_route)():
+        entry = tracker.observe(await (probe or _probe_internet)(), now)
+    else:
+        entry = tracker.link_lost(now)
+    if entry:
+        (notify or _outage_notify)(entry)
+
+
+async def _outage_main():
+    while True:
+        try:
+            await outage_step(OUTAGE_TRACKER)
+        except Exception as e:
+            print(f'[outage] tick failed: {e}')
+        await asyncio.sleep(OUTAGE_INTERVAL)
+
+
+def outage_loop():
+    global OUTAGE_TRACKER
+    OUTAGE_TRACKER = OutageTracker()
+    asyncio.run(_outage_main())
+
+
+# -- Internet speed sample. SPEED_PER_DAY light HTTPS downloads a day at jittered times
+#    (SPEED_BYTES each, from Cloudflare's speed endpoint), skipped during an outage, with
+#    no default route, when disabled, or once SPEED_CAP_BYTES has been used this calendar
+#    month. Samples (ts, mbps|null, bytes, error?) live in ~/.pilink/speed.json (0600),
+#    last SPEED_MAX kept. plan_mbps is the user's plan speed, for the app's comparison.
+SPEED_FILE = CONFIG_DIR / 'speed.json'
+SPEED_URL = 'https://speed.cloudflare.com/__down?bytes='
+SPEED_BYTES = 10_000_000
+SPEED_PER_DAY = 3
+SPEED_CAP_BYTES = 1_000_000_000
+SPEED_MAX = 500
+SPEED_TIMEOUT = 30
+SPEED_DEADLINE = 60
+SPEED_TICK = 60
+SPEED_STORE = None
+
+
+def _speed_month(ts):
+    return time.strftime('%Y-%m', time.localtime(ts))
+
+
+def _speed_clean(s):
+    if not (isinstance(s, dict) and _is_num(s.get('ts')) and _is_num(s.get('bytes'))):
+        return None
+    out = {'ts': s['ts'], 'bytes': s['bytes'], 'mbps': s['mbps'] if _is_num(s.get('mbps')) else None}
+    if isinstance(s.get('error'), str):
+        out['error'] = s['error'][:80]
+    return out
+
+
+def _clean_plan_mbps(v):
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    if not _is_num(v) or not 1 <= v <= 100000:
+        raise ValueError('Plan speed must be between 1 and 100000 Mbps')
+    return round(v, 1)
+
+
+class SpeedStore:
+    def __init__(self, path=None):
+        self.path = path or SPEED_FILE
+        self.lock = threading.Lock()
+        self.samples, self.plan_mbps, self.enabled = [], None, True
+        self.next_due = None
+        try:
+            data = json.loads(Path(self.path).read_text())
+        except (OSError, ValueError):
+            data = {}
+        if isinstance(data, dict):
+            self.samples = [c for c in map(_speed_clean, data.get('samples') or []) if c][-SPEED_MAX:]
+            self.enabled = data.get('enabled') is not False
+            try:
+                self.plan_mbps = _clean_plan_mbps(data.get('plan_mbps'))
+            except ValueError:
+                self.plan_mbps = None
+
+    def _save(self):
+        try:
+            _atomic_write_text(self.path, json.dumps(
+                {'samples': self.samples, 'plan_mbps': self.plan_mbps, 'enabled': self.enabled}))
+        except OSError as e:
+            print(f'[speed] could not save: {e}')
+
+    def _month_bytes(self, now):
+        m = _speed_month(now)
+        return sum(s['bytes'] for s in self.samples if _speed_month(s['ts']) == m)
+
+    def add(self, sample):
+        with self.lock:
+            self.samples = (self.samples + [sample])[-SPEED_MAX:]
+            self._save()
+
+    def configure(self, plan_mbps, enabled):
+        with self.lock:
+            self.plan_mbps, self.enabled = _clean_plan_mbps(plan_mbps), enabled is not False
+            self._save()
+
+    def month_bytes(self, now):
+        with self.lock:
+            return self._month_bytes(now)
+
+    def snapshot(self, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            return {'samples': list(self.samples), 'plan_mbps': self.plan_mbps, 'enabled': self.enabled,
+                    'month_bytes': self._month_bytes(now), 'cap_bytes': SPEED_CAP_BYTES}
+
+    def schedule(self, now, rnd):
+        """Next due time: about 86400/SPEED_PER_DAY after the last sample, +-40% jitter."""
+        gap = 86400 / SPEED_PER_DAY * rnd.uniform(0.6, 1.4)
+        with self.lock:
+            last = self.samples[-1]['ts'] if self.samples else None
+        self.next_due = (last + gap) if last and last + gap > now else now + rnd.uniform(60, 600)
+
+
+def _speed_fetch(nbytes=SPEED_BYTES):
+    """Download nbytes; returns {'bytes', 'seconds'} or raises. Aborts past SPEED_DEADLINE."""
+    t0, got = time.monotonic(), 0
+    req = urllib.request.Request(SPEED_URL + str(nbytes), headers={'user-agent': 'PiLink-speed'})
+    try:
+        with urllib.request.urlopen(req, timeout=SPEED_TIMEOUT) as r:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if time.monotonic() - t0 > SPEED_DEADLINE:
+                    raise TimeoutError('timed out')
+    except Exception as e:
+        e.got_bytes = got
+        raise
+    return {'bytes': got, 'seconds': time.monotonic() - t0}
+
+
+def _speed_sample(fetch, now):
+    try:
+        r = fetch()
+        if r['bytes'] < SPEED_BYTES * 0.9 or r['seconds'] <= 0:
+            return {'ts': now, 'mbps': None, 'bytes': r['bytes'], 'error': 'incomplete download'}
+        return {'ts': now, 'mbps': round(r['bytes'] * 8 / r['seconds'] / 1e6, 2), 'bytes': r['bytes']}
+    except Exception as e:
+        err = (str(e) or type(e).__name__)[:80]
+        return {'ts': now, 'mbps': None, 'bytes': getattr(e, 'got_bytes', 0), 'error': err}
+
+
+def speed_step(store, fetch=None, now=None, outage=None, route=None, rnd=None):
+    """One tick: run a sample if due and allowed. Returns the sample or None."""
+    now = time.time() if now is None else now
+    rnd = rnd or random
+    if store.next_due is None:
+        store.schedule(now, rnd)
+    if not store.enabled or now < store.next_due:
+        return None
+    if (outage or (lambda: bool(OUTAGE_TRACKER and OUTAGE_TRACKER.open)))():
+        return None
+    if not (route or _has_default_route)():
+        return None
+    if store.month_bytes(now) + SPEED_BYTES > SPEED_CAP_BYTES:
+        store.next_due = now + 6 * 3600   # re-check later; resumes when the month rolls over
+        return None
+    sample = _speed_sample(fetch or _speed_fetch, now)
+    store.add(sample)
+    store.schedule(now, rnd)
+    return sample
+
+
+def speed_loop():
+    global SPEED_STORE
+    SPEED_STORE = SpeedStore()
+    while True:
+        try:
+            speed_step(SPEED_STORE)
+        except Exception as e:
+            print(f'[speed] tick failed: {e}')
+        time.sleep(SPEED_TICK)
+
+
 # -- Dispatch table: message type -> (handler method, run in a thread?, pass msg?).
 #    ClientSession.handle() looks every message type up here; each maps to an
 #    on_* handler method, so handle() itself is just auth + this dispatch.
@@ -2906,6 +4228,10 @@ _ROUTES = {
     'get_deploy_key': ('on_get_deploy_key', True, False),
     'git_remove': ('on_git_remove', True, True),
     'set_hostname': ('on_set_hostname', True, True),
+    'get_network': ('on_get_network', True, False),
+    'set_network': ('on_set_network', True, True),
+    'network_confirm': ('on_network_confirm', True, False),
+    'network_revert': ('on_network_revert', True, False),
     'set_repo_switch': ('on_set_repo_switch', True, True),
     'set_managed_service': ('on_set_managed_service', True, True),
     'control_service': ('on_control_service', True, True),
@@ -2945,8 +4271,14 @@ _ROUTES = {
     'register_push': ('on_register_push', False, True),
     'unregister_push': ('on_unregister_push', False, True),
     'set_thresholds': ('on_set_thresholds', False, True),
+    'config_export': ('on_config_export', False, True),
+    'config_import': ('on_config_import', False, True),
+    'config_import_undo': ('on_config_import_undo', False, True),
     'get_thresholds': ('on_get_thresholds', False, True),
     'get_alerts': ('on_get_alerts', False, True),
+    'doctor_events': ('on_doctor_events', True, True),
+    'get_outages': ('on_get_outages', False, True),
+    'set_speed_settings': ('on_set_speed_settings', False, True),
     'clear_alerts': ('on_clear_alerts', False, True),
     'set_sentinel': ('on_set_sentinel', False, True),
     'deploy_sentinel': ('on_deploy_sentinel', False, True),
@@ -2962,6 +4294,7 @@ _ROUTES = {
     'get_agent_status': ('on_get_agent_status', False, True),
     'get_leds': ('on_get_leds', False, True),
     'set_led': ('on_set_led', False, True),
+    'identify': ('on_identify', False, True),
     'get_eth_leds': ('on_get_eth_leds', False, True),
     'set_eth_leds': ('on_set_eth_leds', False, True),
     'get_ip_lock': ('on_get_ip_lock', False, True),
@@ -3082,55 +4415,149 @@ class ClientSession:
             pass
 
     def on_run_update(self, msg):
-        """Apply upgrades, streaming output; report the exact packages changed."""
+        """Apply upgrades, stream progress, and report what ACTUALLY changed.
+
+        Two things used to be wrong here (Needed fixes #8, #9):
+
+        * pip: `pip list --outdated` ran BEFORE anything was sent. It asks PyPI
+          about every installed package -- tens of seconds on a Pi -- so the
+          screen sat silent and looked frozen. The app already holds that list
+          from the check, so it now sends the names; versions come from a local
+          `pip list`, which needs no network. A first line goes out at once.
+        * Success was reported as `changed: before` -- the pre-run list -- so any
+          exit 0 claimed every package updated. Exit 0 means nothing of the sort:
+          pip keeps a version another package pins, apt `upgrade` holds back
+          anything needing new dependencies, and Ubuntu defers phased updates.
+          Now the state is read again afterwards and reported in three groups:
+          updated, kept back (with the reason), and the run's own failure.
+
+        Upgraded Python packages only load when the server restarts, so a pip
+        run that changed something restarts it (systemd brings it back).
+        """
         system = msg.get('system', '')
+        if system not in ('apt-upgrade', 'pip'):
+            self.send({'type': 'update_done', 'system': system, 'ok': False, 'error': 'unknown system'})
+            return
+        say = lambda text: self.send({'type': 'update_output', 'system': system,  # noqa: E731
+                                      'line': text, 'lines': [text]})
+        say('Checking what needs updating…')
+
         if system == 'apt-upgrade':
             before = _parse_apt_upgradable(subprocess.run(
                 ['apt', 'list', '--upgradable'], capture_output=True, text=True, timeout=30).stdout)
+            targets = {i['name']: i for i in before}
             cmd = ['sudo', '-n', 'apt-get', 'upgrade', '-y']
-        elif system == 'pip':
-            before = _pip_outdated()
-            pip = _PIP_BIN if os.path.exists(_PIP_BIN) else 'pip3'
-            names = [i['name'] for i in before]
-            cmd = ([pip, 'install', '-U'] + names) if names else None
         else:
-            self.send({'type': 'update_done', 'system': system, 'ok': False, 'error': 'unknown system'})
+            pip = _PIP_BIN if os.path.exists(_PIP_BIN) else 'pip3'
+            installed = _pip_installed()
+            asked = [n for n in (msg.get('packages') or []) if _valid_pkg_name(n)]
+            if asked:
+                targets = {n: {'name': n, 'old': installed.get(_pkg_key(n), ''), 'new': ''} for n in asked}
+            else:
+                # An app build that doesn't send the list: fall back to asking
+                # PyPI, but the user has already been told something is happening.
+                targets = {i['name']: i for i in _pip_outdated()}
+            cmd = ([pip, 'install', '--upgrade', '--progress-bar', 'off', '--'] + list(targets)) if targets else None
+
+        if not targets:
+            self.send({'type': 'update_done', 'system': system, 'ok': True,
+                       'changed': [], 'kept': [], 'restarting': False})
             return
-        if not cmd:
-            self.send({'type': 'update_done', 'system': system, 'ok': True, 'changed': []})
-            return
-        ok = True
-        # Stream output in BATCHES, not one message per line. pip/apt emit output
-        # faster than the app can parse+dispatch each as its own TCP message, and
-        # the flood piled up on the JS thread and froze the app until the stream
-        # ended. Coalesce up to ~40 lines (or every 0.4s) into one message carrying
-        # `lines` (the batch) plus `line` (the latest, for older app builds).
-        buf: list = []
-        last_flush = time.time()
-        def flush():
-            if not buf:
-                return
-            self.send({'type': 'update_output', 'system': system,
-                       'line': buf[-1], 'lines': list(buf)})
-            buf.clear()
+
+        say(f'Updating {len(targets)} package{"s" if len(targets) != 1 else ""}…')
+        ok, log = self._stream_update(system, cmd)
+
+        # What actually happened, read back from the system itself.
+        if system == 'apt-upgrade':
+            still = {i['name']: i for i in _parse_apt_upgradable(subprocess.run(
+                ['apt', 'list', '--upgradable'], capture_output=True, text=True, timeout=30).stdout)}
+            changed = [targets[n] for n in targets if n not in still]
+            reasons = _apt_hold_reasons(log)
+            kept = [{**targets[n], 'reason': reasons.get(n, 'Still waiting after the update.')}
+                    for n in targets if n in still]
+        else:
+            after = _pip_installed()
+            changed, kept = [], []
+            for n, t in targets.items():
+                old = installed.get(_pkg_key(n), t.get('old', ''))
+                new = after.get(_pkg_key(n), '')
+                if new and new != old:
+                    changed.append({'name': n, 'old': old, 'new': new})
+                else:
+                    kept.append({'name': n, 'old': old, 'new': t.get('new', ''),
+                                 'reason': _pip_hold_reason(n, log)})
+
+        # pip upgrades what it's asked to even when that breaks something else
+        # that pins the old version; it says so and still exits 0. Pass those
+        # lines on rather than calling the run clean.
+        conflicts = [ln.strip()[:240] for ln in log if 'which is incompatible' in ln][:10]
+        restarting = ok and system == 'pip' and bool(changed)
+        audit('run_update', {'system': system, 'ok': ok, 'updated': len(changed),
+                             'kept': len(kept), 'ip': self.addr[0]})
+        self.send({'type': 'update_done', 'system': system, 'ok': ok,
+                   'changed': changed, 'kept': kept, 'restarting': restarting,
+                   'conflicts': conflicts,
+                   **({} if ok else {'error': _last_meaningful(log)})})
+        if restarting:
+            def restart():
+                time.sleep(1.5)   # let update_done flush before the socket drops
+                os._exit(0)       # systemd (Restart=always) relaunches with the new packages
+            threading.Thread(target=restart, daemon=True).start()
+
+    def _stream_update(self, system, cmd):
+        """Run `cmd`, streaming output in batches on a TIMER as well as by line
+        count. Flushing only when a new line arrived meant a quiet stretch (a big
+        download, a build) also held back lines already read. Returns (ok, log)."""
+        import queue
+        q = queue.Queue()
+        log, buf = [], []
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    text=True, bufsize=1)
-            for line in proc.stdout:
-                buf.append(line.rstrip())
-                if len(buf) >= 40 or (time.time() - last_flush) >= 0.4:
-                    flush()
-                    last_flush = time.time()
-            flush()
-            proc.wait(timeout=1800)
-            ok = (proc.returncode == 0)
+                                    text=True, bufsize=1,
+                                    env={**os.environ, 'PYTHONUNBUFFERED': '1',
+                                         'DEBIAN_FRONTEND': 'noninteractive'})
         except Exception as e:
-            ok = False
-            flush()
             self.send({'type': 'update_output', 'system': system,
                        'line': f'error: {e}', 'lines': [f'error: {e}']})
-        audit('run_update', {'system': system, 'ok': ok, 'count': len(before), 'ip': self.addr[0]})
-        self.send({'type': 'update_done', 'system': system, 'ok': ok, 'changed': before})
+            return False, [f'error: {e}']
+
+        def pump():
+            for line in proc.stdout:
+                q.put(line.rstrip())
+            q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+
+        def flush():
+            if buf:
+                self.send({'type': 'update_output', 'system': system, 'line': buf[-1], 'lines': list(buf)})
+                buf.clear()
+        last = time.time()
+        deadline = time.time() + 1800
+        while True:
+            try:
+                line = q.get(timeout=0.4)
+            except queue.Empty:
+                line = ''
+            if line is None:
+                break
+            if line:
+                buf.append(line)
+                log.append(line)
+                if len(log) > 2000:
+                    del log[:1000]
+            if buf and (len(buf) >= 40 or time.time() - last >= 0.4):
+                flush()
+                last = time.time()
+            if time.time() > deadline:
+                proc.kill()
+                log.append('Stopped after 30 minutes.')
+                break
+        flush()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        return proc.returncode == 0, log
 
     def on_check_server_update(self):
         """Report the running version vs the latest GitHub release (or main)."""
@@ -3528,7 +4955,8 @@ class ClientSession:
         127.0.1.1 line in /etc/hosts (so `sudo` doesn't warn about the old name),
         and restarts avahi so mDNS re-advertises <new>.local. The live TCP session
         is unaffected — only discovery/SSH-by-name follow the new name.
-        Sudoers: NOPASSWD /usr/bin/hostnamectl (systemctl is already permitted)."""
+        Root work is done by /usr/local/sbin/pilink-hostname (installed by
+        fix-permissions.sh, one sudoers line); it re-validates the name itself."""
         new = (msg.get('hostname') or '').strip()
         if not re.match(r'^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$', new):
             self.send({'type': 'set_hostname_result', 'ok': False,
@@ -3537,50 +4965,163 @@ class ClientSession:
             old = subprocess.run(['hostname'], capture_output=True, text=True, timeout=5).stdout.strip()
         except Exception:
             old = ''
-        r = subprocess.run(['sudo', '-n', 'hostnamectl', 'set-hostname', new],
-                           capture_output=True, text=True, timeout=15)
+        r = subprocess.run(['sudo', '-n', '/usr/local/sbin/pilink-hostname', new],
+                           capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
-            self.send({'type': 'set_hostname_result', 'ok': False,
-                       'error': (r.stderr or 'hostnamectl failed — add a NOPASSWD sudoers rule for /usr/bin/hostnamectl.').strip()[:300]}); return
-        # /etc/hosts 127.0.1.1 line — best effort; non-fatal if sudo lacks the rule.
-        hosts_ok = False
-        try:
-            hr = subprocess.run(['sudo', '-n', 'sed', '-i',
-                                 rf's/^\(127\.0\.1\.1[[:space:]]\+\).*/\1{new}/', '/etc/hosts'],
-                                capture_output=True, text=True, timeout=10)
-            hosts_ok = (hr.returncode == 0)
-        except Exception:
-            hosts_ok = False
-        try:
-            subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'avahi-daemon'],
-                           capture_output=True, timeout=15)
-        except Exception:
-            pass
-        # hostnamectl already set the static hostname (and NetworkManager reads it),
-        # so the router will show the new name after the Pi's next DHCP lease renewal
-        # or a reboot. To make it immediate, best-effort re-request the lease on the
-        # default interface. Non-disruptive (rebind, not a link down/up). Needs
-        # NOPASSWD for nmcli (Bookworm+) or dhcpcd; otherwise it's a harmless no-op
-        # and the name still propagates on the next renewal/reboot.
-        renew_ok = False
-        try:
-            iface = subprocess.run(
-                ['sh', '-c', "ip route show default 2>/dev/null | awk '{print $5; exit}'"],
-                capture_output=True, text=True, timeout=5).stdout.strip()
-            if iface:
-                rr = subprocess.run(['sudo', '-n', 'nmcli', 'device', 'reapply', iface],
-                                    capture_output=True, timeout=20)
-                renew_ok = (rr.returncode == 0)
-                if not renew_ok:
-                    rr2 = subprocess.run(['sudo', '-n', 'dhcpcd', '-n', iface],
-                                         capture_output=True, timeout=20)
-                    renew_ok = (rr2.returncode == 0)
-        except Exception:
-            renew_ok = False
+            err = (r.stderr or '').strip()
+            if 'password is required' in err or 'not allowed' in err or 'not found' in err or not err:
+                err = 'Hostname change not permitted — run pi-server/fix-permissions.sh on the Pi, then try again.'
+            self.send({'type': 'set_hostname_result', 'ok': False, 'error': err[:300]}); return
+        # The helper also updates /etc/hosts, restarts avahi and re-requests the DHCP
+        # lease (best effort); it reports success only for the hostname itself.
+        hosts_ok = renew_ok = True
         audit('set_hostname', {'old': old, 'new': new, 'hosts_updated': hosts_ok,
                                'dhcp_renewed': renew_ok, 'ip': self.addr[0]})
+        _sync_name_to_hostname()   # notifications, alerts and the advert use the new name now
         self.send({'type': 'set_hostname_result', 'ok': True, 'hostname': new,
                    'hostsUpdated': hosts_ok, 'dhcpRenewed': renew_ok, 'old': old})
+
+    def on_get_network(self):
+        info = _net_info()
+        status = _net_helper({'action': 'status'}, timeout=30)
+        if status.get('ok'):
+            synced = _net_sync(status.get('pending'))
+            if synced == 'gone':
+                broadcast({'type': 'network_reverted'})
+            elif synced == 'adopted':
+                # A change this server didn't know about. This connection, if
+                # it's at the new address, is the same proof as any other.
+                try:
+                    local_ip = self.conn.getsockname()[0]
+                except Exception:
+                    local_ip = ''
+                threading.Thread(target=_net_maybe_confirm, args=(local_ip, self), daemon=True).start()
+        info['helper'] = {'ok': bool(status.get('ok')), 'backend': status.get('backend'),
+                          'error': None if status.get('ok') else status.get('error'),
+                          'pending': status.get('pending'),
+                          # how each interface is configured, and fixed addresses
+                          # written somewhere the network manager ignores
+                          'config': status.get('config')}
+        self.send({'type': 'network_info', 'data': info})
+
+    def on_set_network(self, msg):
+        """Make an interface's address fixed or automatic -- provisionally.
+
+        The app is told the new address BEFORE the change, because the change
+        may cut this very connection. The helper keeps the old settings and puts
+        them back by itself unless a client proves the new ones work: by
+        getting back in at the new address (_net_maybe_confirm), or -- when the
+        connection simply survives, as it does when the address stays the same
+        -- by answering network_pending over it (on_network_confirm)."""
+        method = msg.get('method')
+        iface = msg.get('iface')
+        address = msg.get('address')
+        timeout = 180
+        if method == 'static':
+            mine = {a['address'] for i in _net_info()['interfaces'] for a in i['addresses']}
+            if address not in mine:
+                # Something already answering there would be a duplicate address:
+                # both devices would drop off and on the network at random.
+                try:
+                    taken = subprocess.run(['ping', '-c', '2', '-W', '1', str(address)],
+                                           capture_output=True, timeout=8).returncode == 0
+                except Exception:
+                    taken = False
+                if taken:
+                    self.send({'type': 'network_error',
+                               'error': f'Another device on your network is already using {address}. Pick a different address.'})
+                    return
+        _net_current()                       # forget a change whose timer already ran out
+        if _net_pending and not _net_pending.get('applying'):
+            # We think one's waiting. Ask the helper -- it's the one that acts,
+            # and it may have already undone it.
+            st = _net_helper({'action': 'status'}, timeout=30)
+            if st.get('ok') and _net_sync(st.get('pending')) == 'gone':
+                broadcast({'type': 'network_reverted'})
+        with _net_lock:
+            busy = bool(_net_pending)
+            if not busy:
+                _net_pending.update({'method': method, 'address': address, 'iface': iface, 'applying': True})
+                _net_last.clear()
+                _net_settled.clear()
+        if busy:
+            self.send({'type': 'network_error', 'code': 'busy', 'error': NET_BUSY})
+            return
+        audit('set_network', {'iface': iface, 'method': method, 'address': address, 'ip': self.addr[0]})
+        req = {'action': 'apply', 'iface': iface, 'method': method, 'address': address,
+               'prefix': msg.get('prefix'), 'gateway': msg.get('gateway'),
+               'dns': msg.get('dns') or [], 'timeout': timeout}
+        r = {'ok': False, 'error': 'The change could not be made.'}
+        try:
+            self.send({'type': 'network_applying', 'iface': iface, 'method': method,
+                       'address': address, 'timeout': timeout})
+            r = _net_helper(req)
+        finally:
+            with _net_lock:
+                if r.get('ok'):
+                    _net_pending.update({'applying': False, 'deadline': r.get('confirmBy'),
+                                         'applied_at': time.time()})
+                else:
+                    _net_pending.clear()
+                    if r.get('code') != 'busy':
+                        # Kept so an app that got back in mid-switch, and asks
+                        # to confirm, hears why -- this connection may be gone.
+                        _net_last.clear()
+                        _net_last.update({'outcome': 'failed', 'error': r.get('error')})
+            _net_settled.set()
+        if r.get('code') == 'busy':
+            # The helper has a change we didn't know about. Take it on, so the
+            # app can show it (with Undo) and a client at its address confirms it.
+            st = _net_helper({'action': 'status'}, timeout=30)
+            if st.get('ok'):
+                _net_sync(st.get('pending'))
+            self.send({'type': 'network_error', 'code': 'busy', 'error': NET_BUSY})
+            return
+        if not r.get('ok'):
+            print(f'[network] change refused: {r.get("error")}')
+            self.send({'type': 'network_error', 'error': r.get('error') or 'The change could not be made.'})
+            return
+        print(f'[network] {iface} -> {method} {address or ""}; waiting for a client to confirm')
+        # To every app, not just this connection: it may be gone, and the app
+        # may already be back in on a new one. An app that receives this over a
+        # connection at the new address answers network_confirm -- that round
+        # trip, after the switch, is the proof.
+        broadcast({'type': 'network_pending', 'confirmBy': r.get('confirmBy'), 'backend': r.get('backend'),
+                   'iface': iface, 'method': method, 'address': address})
+
+    def on_network_confirm(self):
+        # Sent mid-switch (the app got back in before the helper finished)?
+        # Judge it once the switch is done.
+        _net_settled.wait(160)
+        if not self.authed:
+            return
+        try:
+            local_ip = self.conn.getsockname()[0]
+        except Exception:
+            local_ip = ''
+        r = _net_confirm('the app confirmed', local_ip)
+        if r.get('already'):
+            self.send({'type': 'network_confirmed'})   # this app may have missed the broadcast
+        elif not r.get('ok'):
+            self.send({'type': 'network_error', 'error': r.get('error')})
+
+    def on_network_revert(self):
+        """Undo -- the one manual action on a pending change. (There's no manual
+        confirm: keeping a change PiLink never reached the Pi through could
+        strand it.) Puts the saved settings back now instead of at the timer."""
+        _net_settled.wait(160)
+        r = _net_helper({'action': 'revert'})
+        with _net_lock:
+            _net_pending.clear()
+            _net_last.clear()
+            _net_last['outcome'] = 'reverted'
+        if not r.get('ok'):
+            self.send({'type': 'network_error', 'error': r.get('error')})
+        elif r.get('reverted') is False:
+            self.send({'type': 'network_reverted', 'nothing': True})   # already gone -- say so, change nothing
+        else:
+            print('[network] change undone from the app')
+            broadcast({'type': 'network_reverted'})
 
     def on_set_repo_switch(self, msg):
         """Turn every service under a repo dir off (disable --now) or on (enable --now).
@@ -3665,8 +5206,15 @@ class ClientSession:
                         _save_auth_fails(_AUTH_FAILS)
                     self.authed = True
                     audit('auth_ok', {'ip': ip})
+                    try:
+                        local_ip = self.conn.getsockname()[0]
+                    except Exception:
+                        local_ip = ''
+                    if _net_pending:
+                        threading.Thread(target=_net_maybe_confirm, args=(local_ip, self), daemon=True).start()
                     self.send({'type': 'auth_ok', 'piId': CONFIG['pi_id'],
                                'version': CONFIG['version'], 'name': CONFIG['name'],
+                               'model': CONFIG.get('model'), 'kind': CONFIG.get('kind'),
                                'tailscaleIp': get_tailscale_ip()})
                     threading.Thread(target=self.stats_loop, daemon=True).start()
                     threading.Thread(target=self._idle_watchdog, daemon=True).start()
@@ -3774,6 +5322,8 @@ class ClientSession:
         tok = (msg.get('token') or '').strip()
         if tok:
             toks = load_push_tokens()
+            if tok not in toks:
+                _sentinel_mark_verified(0)   # new token: old proof was for another device
             entry = toks.get(tok, {})
             entry['categories'] = [c for c in (msg.get('categories') or list(PUSH_CATEGORIES)) if c in PUSH_CATEGORIES]
             entry['updated'] = int(time.time())
@@ -3786,17 +5336,77 @@ class ClientSession:
         toks = load_push_tokens()
         if toks.pop(tok, None) is not None:
             save_push_tokens(toks)
+            _sentinel_mark_verified(0)
 
     def on_set_thresholds(self, msg):
-        th = {k: msg.get(k) for k in ('cpuWarnPct', 'ramWarnPct', 'tempWarnC', 'diskWarnPct') if msg.get(k)}
+        try:
+            th = _clean_thresholds({k: msg.get(k) for k in _THRESHOLD_KEYS})
+        except ValueError as e:
+            self.send({'type': 'error', 'message': str(e)})
+            return
         save_thresholds(th)
         self.send({'type': 'thresholds', 'data': th})
+
+    def on_config_export(self, msg):
+        audit('config_export', {'ip': self.addr[0]})
+        self.send({'type': 'config_export_result',
+                   'backup': config_export(msg.get('include_commands') is True)})
+
+    def on_config_import(self, msg):
+        dry = msg.get('dry_run') is not False   # anything but an explicit false is a dry run
+        try:
+            res = config_import(msg.get('backup'), dry)
+        except ValueError as e:
+            self.send({'type': 'config_import_result', 'ok': False, 'dry_run': dry, 'error': str(e)})
+            return
+        except Exception as e:
+            self.send({'type': 'config_import_result', 'ok': False, 'dry_run': dry,
+                       'error': f'import failed, previous config restored: {e}'})
+            return
+        if not dry:
+            audit('config_import', {'ip': self.addr[0], 'summary': res['summary']})
+        self.send({'type': 'config_import_result', **res})
+
+    def on_config_import_undo(self, msg):
+        try:
+            res = config_import_undo()
+        except Exception as e:
+            self.send({'type': 'config_import_undo_result', 'ok': False, 'error': str(e)})
+            return
+        audit('config_import_undo', {'ip': self.addr[0]})
+        self.send({'type': 'config_import_undo_result', **res})
 
     def on_get_thresholds(self, msg):
         self.send({'type': 'thresholds', 'data': load_thresholds()})
 
     def on_get_alerts(self, msg):
         self.send({'type': 'alerts_list', 'data': _load_alerts()})
+
+    def on_doctor_events(self, msg):
+        try:
+            data = read_doctor_events(msg.get('limit', 50))
+        except OSError as exc:
+            error('doctor_events', exc)
+            self.send({'type': 'error', 'message': 'Cannot read the doctor log on this Pi'})
+            return
+        self.send({'type': 'doctor_events', **data})
+
+    def on_get_outages(self, msg):
+        snap = OUTAGE_TRACKER.snapshot() if OUTAGE_TRACKER else {
+            'current': {'down': False}, 'outages': [], 'probing': False}
+        snap['speed'] = SPEED_STORE.snapshot() if SPEED_STORE else None
+        self.send({'type': 'outages', **snap})
+
+    def on_set_speed_settings(self, msg):
+        if not SPEED_STORE:
+            self.send({'type': 'error', 'message': 'Speed sampling is not running'})
+            return
+        try:
+            SPEED_STORE.configure(msg.get('plan_mbps'), msg.get('enabled'))
+        except ValueError as e:
+            self.send({'type': 'error', 'message': str(e)})
+            return
+        self.on_get_outages(msg)
 
     def on_clear_alerts(self, msg):
         _save_alerts([]); audit('clear_alerts', {'ip': self.addr[0]}); self.send({'type': 'alerts_list', 'data': []})
@@ -3891,7 +5501,7 @@ class ClientSession:
     def on_sentinel_test_ack(self, msg):
         """The phone telling us the test alert actually landed. This is the only
         signal that the whole chain works; nothing on the Pi can observe it."""
-        _SENTINEL_VERIFY['confirmed'] = True
+        sentinel_ack_test(msg.get('nonce') or '', bool(msg.get('manual')))
         self.send({'type': 'sentinel_status', 'data': sentinel_status()})
 
     def on_verify_sentinel(self, msg):
@@ -3952,7 +5562,11 @@ class ClientSession:
 
     def on_set_agent_config(self, msg):
         cfg = load_agent_config()
-        incoming = {k: v for k, v in msg.get('config', {}).items() if k in ALLOWED_AGENT_KEYS}
+        try:
+            incoming = _clean_agent_config(msg.get('config', {}))
+        except ValueError as e:
+            self.send({'type': 'error', 'message': str(e)})
+            return
         cfg.update(incoming)
         save_agent_config(cfg)
         self.send({'type': 'agent_config', 'data': cfg})
@@ -3971,6 +5585,13 @@ class ClientSession:
         except Exception as e:
             self.send({'type': 'led_error', 'name': led_name, 'message': str(e)})
             self.send({'type': 'leds', 'data': get_leds()})
+
+    def on_identify(self, msg):
+        try:
+            names, kind, secs = identify_start(msg.get('seconds'))
+            self.send({'type': 'identify_result', 'leds': names, 'kind': kind, 'seconds': secs})
+        except Exception as e:
+            self.send({'type': 'led_error', 'name': 'ACT', 'message': str(e)})
 
     def on_get_eth_leds(self, msg):
         self.send({'type': 'eth_leds', 'data': get_eth_led_config()})
@@ -4533,6 +6154,7 @@ def mdns_register_loop():
                 port=PORT,
                 properties={
                     'model': CONFIG['model'],
+                    'kind': CONFIG.get('kind', 'unknown'),
                     # NO pairingKey. It used to be here, which handed full
                     # control of this Pi -- terminal included -- to anything on
                     # the same Wi-Fi that could read multicast. The app now
@@ -4551,10 +6173,17 @@ def mdns_register_loop():
             print(f'[mdns] Advertising _pilink._tcp.local. as "{CONFIG["name"]}" on {ip}:{PORT}')
 
             last_ip = ip
+            last_name = CONFIG['name']
             while True:
                 time.sleep(30)
                 if get_local_ip() != last_ip:
                     print('[mdns] IP changed, re-registering service')
+                    break
+                # The advert's instance name is CONFIG['name']; re-register when
+                # the Pi was renamed (in the app or outside it).
+                _sync_name_to_hostname()
+                if CONFIG['name'] != last_name:
+                    print('[mdns] name changed, re-registering service')
                     break
         except Exception as e:
             print(f'[mdns] error: {e}')
@@ -4626,6 +6255,35 @@ def _accept_session(conn, addr):
         return
     ClientSession(conn, addr).run()
 
+def sd_notify(msg, env=os.environ):
+    """Send a systemd notification (READY=1, WATCHDOG=1). Silent no-op when
+    NOTIFY_SOCKET is unset (dev runs, units without Type=notify)."""
+    path = env.get('NOTIFY_SOCKET')
+    if not path:
+        return False
+    if path.startswith('@'):
+        path = '\0' + path[1:]   # abstract namespace socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.settimeout(2)
+            s.connect(path)
+            s.sendall(msg.encode())
+        return True
+    except OSError:
+        return False
+
+# Updated every pass of the accept loop in serve(); the watchdog thread only
+# pings systemd while it is fresh, so a hung main loop gets the unit restarted.
+_main_beat = {'ts': time.time()}
+WATCHDOG_PING_S = 20
+WATCHDOG_STALE_S = 40
+
+def _watchdog_loop():
+    while True:
+        if time.time() - _main_beat['ts'] < WATCHDOG_STALE_S:
+            sd_notify('WATCHDOG=1')
+        time.sleep(WATCHDOG_PING_S)
+
 def serve():
     # TLS is required on this port (see _accept_session); plaintext only if the
     # owner opts in. The self-signed cert is generated on first run; the app pins
@@ -4650,8 +6308,18 @@ def serve():
     ip = get_local_ip()
     print(f'[pilink] Listening on 0.0.0.0:{PORT}  (IP: {ip})')
 
+    srv.settimeout(5)   # wake regularly so the watchdog beat stays fresh
+    _main_beat['ts'] = time.time()
+    sd_notify('READY=1')
+    threading.Thread(target=_watchdog_loop, daemon=True).start()
+
     while True:
-        conn, addr = srv.accept()
+        _main_beat['ts'] = time.time()
+        try:
+            conn, addr = srv.accept()
+        except socket.timeout:
+            continue
+        conn.settimeout(None)   # accepted sockets must not inherit the 5s timeout
         print(f'[pilink] {addr} connected')
         threading.Thread(target=_accept_session, args=(conn, addr), daemon=True).start()
 
@@ -4690,6 +6358,10 @@ def _announce_going_down(signum, frame):
     second one.
     """
     try:
+        identify_stop()
+    except Exception:
+        pass
+    try:
         if _system_is_stopping():
             broadcast({'type': 'going_down', 'reason': 'shutdown'})
             time.sleep(0.3)      # let the writes reach the wire
@@ -4714,4 +6386,6 @@ if __name__ == '__main__':
     threading.Thread(target=icloud_register_loop, daemon=True).start()
     threading.Thread(target=mdns_register_loop,   daemon=True).start()
     threading.Thread(target=event_pusher_loop,     daemon=True).start()
+    threading.Thread(target=outage_loop,           daemon=True).start()
+    threading.Thread(target=speed_loop,            daemon=True).start()
     serve()

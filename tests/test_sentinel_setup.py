@@ -17,6 +17,7 @@ So these tests assert on WHAT THE USER IS TOLD, not just on return codes. A
 deploy that fails is fine; a deploy that fails without naming the fix is the bug.
 """
 import ast
+import hmac
 import json
 import sys
 import time
@@ -400,6 +401,13 @@ def test_the_cron_and_secret_are_always_set(tmp_path):
     ok, _, _, _ = _deploy(cf, tmp_path)
     assert ok
     assert cf.secrets == ["SENTINEL_SECRET"]
+    assert cf.schedules == [[]]   # alarm mode: no cron, clears a stale one
+
+
+def test_the_kv_fallback_keeps_its_cron_sweeper(tmp_path):
+    cf = FakeCloudflare(durable_objects=False)
+    ok, _, _, _ = _deploy(cf, tmp_path)
+    assert ok
     assert cf.schedules == [[{"cron": "* * * * *"}]]
 
 
@@ -422,7 +430,7 @@ def _verify(sent_ok=True, ack_after=None, health=None, tmp_path=None):
     cfg_file = (tmp_path / "sentinel.json") if tmp_path else Path("/dev/null")
     if tmp_path:
         cfg_file.write_text(json.dumps(cfg))
-    state = {"active": False, "startedAt": 0, "confirmed": False}
+    state = {"active": False, "startedAt": 0, "confirmed": False, "nonce": ""}
     sends, emitted, finished = [], [], []
 
     started = time.time()
@@ -442,7 +450,7 @@ def _verify(sent_ok=True, ack_after=None, health=None, tmp_path=None):
         return sent_ok
 
     ns = load(
-        {"sentinel_run_verification"},
+        {"sentinel_run_verification", "_sentinel_mark_verified"},
         load_sentinel_config=lambda: cfg,
         CONFIG={"name": "streaming-pi"},
         _SENTINEL_VERIFY=state,
@@ -450,7 +458,7 @@ def _verify(sent_ok=True, ack_after=None, health=None, tmp_path=None):
         sentinel_send=send,
         _sentinel_health=lambda c, d=None: health,
         SENTINEL_CONFIG_FILE=cfg_file,
-        json=json, time=Clock(),
+        json=json, time=Clock(), secrets=__import__("secrets"),
         _SENTINEL_TEST_UNTIL=0,
     )
     ns["sentinel_run_verification"](emitted.append,
@@ -502,3 +510,64 @@ def test_every_failure_explains_itself():
         (ok, detail), _, _ = _verify(health=health)
         assert not ok
         assert len(detail["message"]) > 40 and detail["stage"]
+
+
+# ── nonce-gated confirmation ─────────────────────────────────────────────────
+
+def _acker(active=True, started_ago=0, nonce="abc123", cfg_file=None):
+    state = {"active": active, "startedAt": time.time() - started_ago,
+             "confirmed": False, "nonce": nonce}
+    ns = load({"sentinel_ack_test", "_sentinel_mark_verified"},
+              _SENTINEL_VERIFY=state, SENTINEL_VERIFY_GRACE=45, time=time, hmac=hmac,
+              load_sentinel_config=lambda: json.loads(cfg_file.read_text()),
+              SENTINEL_CONFIG_FILE=cfg_file, json=json)
+    return ns, state
+
+
+def test_matching_nonce_confirms():
+    ns, st = _acker()
+    assert ns["sentinel_ack_test"]("abc123") is True and st["confirmed"]
+
+
+def test_wrong_or_missing_nonce_does_not_confirm():
+    ns, st = _acker()
+    for bad in ("zzz", "", None, 5, "ABC123"):
+        assert ns["sentinel_ack_test"](bad) is False
+    assert not st["confirmed"]
+
+
+def test_stale_ack_after_verification_ended_is_refused():
+    ns, st = _acker(active=False)
+    assert ns["sentinel_ack_test"]("abc123") is False and not st["confirmed"]
+
+
+def test_manual_confirm_refused_before_test_push_could_be_sent():
+    ns, st = _acker(started_ago=5)
+    assert ns["sentinel_ack_test"]("", manual=True) is False and not st["confirmed"]
+
+
+def test_manual_confirm_allowed_after_grace_while_active():
+    ns, st = _acker(started_ago=60)
+    assert ns["sentinel_ack_test"]("", manual=True) is True and st["confirmed"]
+    ns2, st2 = _acker(active=False, started_ago=60)
+    assert ns2["sentinel_ack_test"]("", manual=True) is False
+
+
+def test_mark_verified_zero_resets_to_not_verified(tmp_path):
+    f = tmp_path / "sentinel.json"
+    f.write_text(json.dumps({"url": "https://w/beat", "verifiedAt": 99}))
+    ns, _ = _acker(cfg_file=f)
+    ns["_sentinel_mark_verified"](0)
+    assert "verifiedAt" not in json.loads(f.read_text())
+    ns["_sentinel_mark_verified"](123)
+    assert json.loads(f.read_text())["verifiedAt"] == 123
+
+
+def test_push_token_change_clears_verification():
+    """Registering a new token / removing one must reset Armed (source check:
+    the handlers are methods, which the top-level loader cannot exec)."""
+    src = SERVER.read_text()
+    for name in ("on_register_push", "on_unregister_push"):
+        start = src.index(f"def {name}(")
+        body = src[start:src.index("\n    def ", start + 10)]
+        assert "_sentinel_mark_verified(0)" in body, name
