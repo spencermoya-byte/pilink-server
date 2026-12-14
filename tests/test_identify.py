@@ -169,4 +169,6 @@ def test_route_registered():
     src = SERVER.read_text()
     assert "'identify': ('on_identify', False, True)" in src
     assert "def on_identify" in src
-    assert "VERSION = '0.3.22'" in src
+    # At least the version that added it (not equal: every later bump would break this).
+    ver = re.search(r"^VERSION = '(\d+)\.(\d+)\.(\d+)'", src, re.M)
+    assert ver and tuple(map(int, ver.groups())) >= (0, 3, 20)

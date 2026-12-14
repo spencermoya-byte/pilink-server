@@ -2021,7 +2021,7 @@ def load_agent_status():
     return {'agentRunning': False, 'watchedServices': 0}
 
 # Pre-launch — bumped by hand for now. Real version control comes later.
-VERSION = '0.3.22'
+VERSION = '0.3.24'
 
 def load_config():
     if CONFIG_FILE.exists():
@@ -4099,12 +4099,16 @@ class SpeedStore:
     def __init__(self, path=None):
         self.path = path or SPEED_FILE
         self.lock = threading.Lock()
-        self.samples, self.plan_mbps, self.enabled = [], None, True
+        # Off until asked. The speed sample spends data (capped, but real), and
+        # its screen is a dev-mode feature: a Pi whose owner can't see the
+        # switch must not be sampling behind their back. A Pi that already has
+        # samples keeps its setting (it was on by default before).
+        self.samples, self.plan_mbps, self.enabled = [], None, False
         self.next_due = None
         try:
             data = json.loads(Path(self.path).read_text())
         except (OSError, ValueError):
-            data = {}
+            data = None
         if isinstance(data, dict):
             self.samples = [c for c in map(_speed_clean, data.get('samples') or []) if c][-SPEED_MAX:]
             self.enabled = data.get('enabled') is not False
@@ -4325,13 +4329,190 @@ def _thermostat():
     return api, _THERMOSTAT['store']
 
 
+# ── Terminal shells that outlive a connection ───────────────────────────────
+# iOS drops the socket a few seconds after PiLink leaves the screen (switching
+# apps to copy a command is enough). A shell that dies with its socket loses
+# its folder, its variables and whatever was running, so the next command
+# quietly starts over in ~. A client that asks for it (auth 'termResume') gets
+# a shell that is kept for TERM_KEEP_SEC after its connection goes, with the
+# output it missed buffered, and handed back when that app reconnects with the
+# token the shell was issued over the authenticated channel. Older apps don't
+# ask, and keep the old one-shell-per-connection behaviour.
+TERM_KEEP_SEC = 15 * 60
+TERM_MAX_KEPT = 4
+TERM_BACKLOG_CHARS = 64 * 1024
+_TERM_SESSIONS = []
+_TERM_LOCK = threading.Lock()
+_TERM_REAPER = {'started': False}
+
+
+def _spawn_shell():
+    pid, fd = pty.fork()
+    if pid == 0:
+        # Without this, bash inherits whatever cwd the pilink systemd service
+        # happens to be running from (its own ~/.pilink config folder) instead
+        # of starting somewhere sensible like a normal login shell would.
+        try:
+            os.chdir(os.path.expanduser('~'))
+        except OSError:
+            pass
+        os.execvpe('/bin/bash', ['/bin/bash', '-i'], {**os.environ, 'TERM': 'xterm-256color'})
+    return pid, fd
+
+
+class TermSession:
+    """One interactive shell on a PTY. Attached to at most one client at a
+    time; while detached, its output goes to a capped backlog that the next
+    attach replays, so a command that kept running (a ping, a build) loses
+    nothing and lands in the block it belongs to."""
+
+    def __init__(self, client, keep, spawn=None):
+        self.pid, self.fd = (spawn or _spawn_shell)()
+        self.keep = keep
+        self.token = secrets.token_urlsafe(32) if keep else None
+        self.client = client
+        self.detached_at = None
+        self.alive = True
+        self.created = time.time()
+        self._backlog = []
+        self._backlog_len = 0
+        self._lock = threading.Lock()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _emit(self, text):
+        # Held while sending too, so a reattach's replay can never be
+        # overtaken by newer output.
+        with self._lock:
+            if self.client is not None:
+                self.client.send({'type': 'terminal_output', 'data': text})
+                return
+            self._backlog.append(text)
+            self._backlog_len += len(text)
+            while self._backlog_len > TERM_BACKLOG_CHARS and len(self._backlog) > 1:
+                self._backlog_len -= len(self._backlog.pop(0))
+            if self._backlog_len > TERM_BACKLOG_CHARS:
+                self._backlog[0] = self._backlog[0][-TERM_BACKLOG_CHARS:]
+                self._backlog_len = len(self._backlog[0])
+
+    def _read(self):
+        # Coalesce PTY output: a command that dumps a lot (cat, a build) otherwise
+        # floods the app with tiny messages and freezes its JS thread. Same bytes,
+        # far fewer messages; the idle-flush keeps interactive output instant.
+        co = StreamCoalescer(self._emit)
+        while True:
+            try:
+                r, _, _ = select.select([self.fd], [], [], 0.05)
+                if r:
+                    data = os.read(self.fd, 4096)
+                    if not data:
+                        break
+                    co.add(_sanitise_pty(data).decode('utf-8', errors='replace'))
+                else:
+                    co.flush()
+            except OSError:
+                break
+        co.flush()
+        self.alive = False
+        with _TERM_LOCK:
+            if self in _TERM_SESSIONS:
+                _TERM_SESSIONS.remove(self)
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except (OSError, ChildProcessError):
+            pass
+
+    def write(self, data):
+        try:
+            os.write(self.fd, data.encode())
+        except OSError:
+            pass
+
+    def attach(self, client):
+        with self._lock:
+            self.client = client
+            self.detached_at = None
+            missed, self._backlog, self._backlog_len = ''.join(self._backlog), [], 0
+            if missed:
+                client.send({'type': 'terminal_output', 'data': missed})
+
+    def detach(self, client):
+        """Called when `client`'s connection ends. A kept shell waits for its
+        app to come back; any other shell ends with the connection."""
+        with self._lock:
+            if self.client is not client:
+                return          # already handed to a newer connection
+            self.client = None
+            self.detached_at = time.time()
+        if not self.keep:
+            self.kill()
+
+    def kill(self):
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _term_keep(sess):
+    """Register a kept shell; past TERM_MAX_KEPT, the longest-detached goes."""
+    with _TERM_LOCK:
+        _TERM_SESSIONS.append(sess)
+        spare = sorted((s for s in _TERM_SESSIONS if s.detached_at is not None),
+                       key=lambda s: s.detached_at)
+        extra = len(_TERM_SESSIONS) - TERM_MAX_KEPT
+        victims = spare[:max(extra, 0)]
+        for v in victims:
+            _TERM_SESSIONS.remove(v)
+        if not _TERM_REAPER['started']:
+            _TERM_REAPER['started'] = True
+            threading.Thread(target=_term_reaper, daemon=True).start()
+    for v in victims:
+        v.kill()
+
+
+def _term_claim(token):
+    """The kept shell this token was issued for, if it is still alive."""
+    if not isinstance(token, str) or not token:
+        return None
+    with _TERM_LOCK:
+        for s in _TERM_SESSIONS:
+            if s.alive and s.token and hmac.compare_digest(s.token.encode(), token.encode()):
+                return s
+    return None
+
+
+def _term_expired(now=None):
+    """Pull out kept shells nobody has come back for within TERM_KEEP_SEC."""
+    now = time.time() if now is None else now
+    with _TERM_LOCK:
+        gone = [s for s in _TERM_SESSIONS
+                if s.detached_at is not None and now - s.detached_at > TERM_KEEP_SEC]
+        for s in gone:
+            _TERM_SESSIONS.remove(s)
+    return gone
+
+
+def _term_reaper():
+    while True:
+        time.sleep(30)
+        for s in _term_expired():
+            audit('terminal_expired', {'pid': s.pid})
+            s.kill()
+
+
 class ClientSession:
     def __init__(self, conn, addr):
         self.conn    = conn
         self.addr    = addr
         self.authed  = False
         self.buf     = ''
-        self.term_pid = self.term_fd = None
+        self.term = None           # TermSession
+        self.term_resume = False   # client can pick a kept shell back up
+        self._term_lock = threading.Lock()
         self.ssh_client = self.ssh_channel = None
         self.log_proc = None
         self.last_active = time.time()
@@ -5206,6 +5387,8 @@ class ClientSession:
                         _save_auth_fails(_AUTH_FAILS)
                     self.authed = True
                     audit('auth_ok', {'ip': ip})
+                    self.term_resume = msg.get('termResume') is True
+                    kept = _term_claim(msg.get('termToken')) if self.term_resume else None
                     try:
                         local_ip = self.conn.getsockname()[0]
                     except Exception:
@@ -5215,7 +5398,14 @@ class ClientSession:
                     self.send({'type': 'auth_ok', 'piId': CONFIG['pi_id'],
                                'version': CONFIG['version'], 'name': CONFIG['name'],
                                'model': CONFIG.get('model'), 'kind': CONFIG.get('kind'),
-                               'tailscaleIp': get_tailscale_ip()})
+                               'tailscaleIp': get_tailscale_ip(),
+                               **({'termResumed': kept is not None} if self.term_resume else {})})
+                    if kept is not None:
+                        # After auth_ok, so the app knows its shell survived
+                        # before the output it missed arrives.
+                        self.term = kept
+                        kept.attach(self)
+                        audit('terminal_resume', {'ip': ip, 'pid': kept.pid})
                     threading.Thread(target=self.stats_loop, daemon=True).start()
                     threading.Thread(target=self._idle_watchdog, daemon=True).start()
                     with SESSIONS_LOCK:
@@ -5812,45 +6002,19 @@ class ClientSession:
         self.send({'type': 'services', 'data': build_services()})
 
     def on_term_input(self, msg):
-        if self.term_fd is None:
-            self.term_pid, self.term_fd = pty.fork()
-            if self.term_pid == 0:
-                # Without this, bash inherits whatever cwd the pilink systemd
-                # service happens to be running from (its own ~/.pilink config
-                # folder) instead of starting somewhere sensible like a normal
-                # login shell would.
-                try:
-                    os.chdir(os.path.expanduser('~'))
-                except OSError:
-                    pass
-                os.execvpe('/bin/bash', ['/bin/bash', '-i'],
-                           {**os.environ, 'TERM': 'xterm-256color'})
-            else:
-                # The terminal is the highest-privilege surface in the product
-                # and was the only one leaving no audit record. Logged once per
-                # PTY, not per keystroke.
-                audit('terminal_open', {'ip': self.addr[0], 'pid': self.term_pid})
-                threading.Thread(target=self._term_read, daemon=True).start()
-        try:
-            os.write(self.term_fd, msg['data'].encode())
-        except OSError: pass
-
-    def _term_read(self):
-        # Coalesce PTY output: a command that dumps a lot (cat, a build) otherwise
-        # floods the app with tiny messages and freezes its JS thread. Same bytes,
-        # far fewer messages; the idle-flush keeps interactive output instant.
-        co = StreamCoalescer(lambda s: self.send({'type': 'terminal_output', 'data': s}))
-        while True:
-            try:
-                r, _, _ = select.select([self.term_fd], [], [], 0.05)
-                if r:
-                    data = os.read(self.term_fd, 4096)
-                    if not data: break
-                    co.add(_sanitise_pty(data).decode('utf-8', errors='replace'))
-                else:
-                    co.flush()
-            except OSError: break
-        co.flush()
+        # Handlers run in threads: without the lock two keystrokes arriving
+        # together could each start a shell.
+        with self._term_lock:
+            if self.term is None or not self.term.alive:
+                self.term = TermSession(self, keep=self.term_resume)
+                audit('terminal_open', {'ip': self.addr[0], 'pid': self.term.pid})
+                if self.term.keep:
+                    _term_keep(self.term)
+                    self.send({'type': 'terminal_session', 'token': self.term.token})
+            term = self.term
+        data = msg.get('data', '')
+        if isinstance(data, str):
+            term.write(data)
 
     def on_tail_log(self, msg):
         self.on_stop_log()
@@ -6055,12 +6219,8 @@ class ClientSession:
         self.authed = False
         with SESSIONS_LOCK:
             ACTIVE_SESSIONS.discard(self)
-        if self.term_pid:
-            try: os.kill(self.term_pid, 9)
-            except Exception: pass
-        if self.term_fd:
-            try: os.close(self.term_fd)
-            except Exception: pass
+        if self.term is not None:
+            self.term.detach(self)
         if self.ssh_client:
             try: self.ssh_client.close()
             except Exception: pass

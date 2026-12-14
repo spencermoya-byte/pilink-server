@@ -1,5 +1,6 @@
 """Internet speed sample: due/skip rules, monthly cap, persistence, settings, route."""
 import ast
+import re
 import json
 import os
 import random
@@ -32,6 +33,13 @@ def ok_fetch():
     return {"bytes": 10_000_000, "seconds": 2.0}
 
 
+def on(mod):
+    """A store whose owner turned sampling on (new Pis start with it off)."""
+    st = mod["SpeedStore"]()
+    st.enabled = True
+    return st
+
+
 def run(mod, store, now, **kw):
     kw.setdefault("fetch", ok_fetch)
     kw.setdefault("outage", lambda: False)
@@ -40,7 +48,7 @@ def run(mod, store, now, **kw):
 
 
 def test_first_sample_waits_then_records_mbps(mod):
-    st = mod["SpeedStore"]()
+    st = on(mod)
     assert run(mod, st, T0) is None          # scheduled 60-600 s out
     s = run(mod, st, T0 + 700)
     assert s["mbps"] == 40.0 and s["bytes"] == 10_000_000
@@ -48,7 +56,7 @@ def test_first_sample_waits_then_records_mbps(mod):
 
 
 def test_skips_outage_no_route_and_disabled(mod):
-    st = mod["SpeedStore"]()
+    st = on(mod)
     st.next_due = T0
     assert run(mod, st, T0, outage=lambda: True) is None
     assert run(mod, st, T0, route=lambda: False) is None
@@ -58,7 +66,7 @@ def test_skips_outage_no_route_and_disabled(mod):
 
 
 def test_failure_recorded_with_error(mod):
-    st = mod["SpeedStore"]()
+    st = on(mod)
     st.next_due = T0
 
     def boom():
@@ -68,7 +76,7 @@ def test_failure_recorded_with_error(mod):
 
 
 def test_monthly_cap_stops_sampling(mod):
-    st = mod["SpeedStore"]()
+    st = on(mod)
     st.samples = [{"ts": T0, "mbps": 10, "bytes": 995_000_000}]
     st.next_due = T0
     assert run(mod, st, T0 + 10) is None
@@ -77,7 +85,7 @@ def test_monthly_cap_stops_sampling(mod):
 
 
 def test_persist_cap_and_reload(mod):
-    st = mod["SpeedStore"]()
+    st = on(mod)
     for i in range(mod["SPEED_MAX"] + 5):
         st.add({"ts": T0 + i, "mbps": 1.0, "bytes": 1})
     st.configure(300, True)
@@ -86,6 +94,23 @@ def test_persist_cap_and_reload(mod):
     assert len(snap["samples"]) == mod["SPEED_MAX"] and snap["plan_mbps"] == 300
     assert snap["enabled"] is True and snap["cap_bytes"] == mod["SPEED_CAP_BYTES"]
     assert oct(os.stat(again.path).st_mode & 0o777) in ("0o600", "0o644", "0o664")
+
+
+def test_a_new_pi_does_not_sample_until_asked(mod):
+    """The Internet screen is a dev-mode feature: a Pi whose owner can't see
+    the switch must not spend data on speed samples behind their back."""
+    st = mod["SpeedStore"]()
+    assert st.enabled is False
+    st.next_due = T0
+    assert run(mod, st, T0 + 10) is None and st.samples == []
+
+
+def test_a_pi_that_already_sampled_keeps_sampling(mod):
+    mod["SPEED_FILE"].write_text(json.dumps({"samples": [{"ts": T0, "mbps": 50.0, "bytes": 1}],
+                                             "plan_mbps": None}))
+    assert mod["SpeedStore"]().enabled is True
+    mod["SPEED_FILE"].write_text(json.dumps({"samples": [], "enabled": False}))
+    assert mod["SpeedStore"]().enabled is False
 
 
 def test_plan_validation(mod):
@@ -100,4 +125,6 @@ def test_route_registered():
     src = SERVER.read_text()
     assert "'set_speed_settings': ('on_set_speed_settings', False, True)" in src
     assert "def on_set_speed_settings" in src
-    assert "VERSION = '0.3.22'" in src
+    # At least the version that added it (not equal: every later bump would break this).
+    ver = re.search(r"^VERSION = '(\d+)\.(\d+)\.(\d+)'", src, re.M)
+    assert ver and tuple(map(int, ver.groups())) >= (0, 3, 19)
